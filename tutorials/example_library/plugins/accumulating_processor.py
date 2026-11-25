@@ -6,7 +6,7 @@ import math
 
 from rpp_plugin_types.example_library import ScalarAccumulator
 from rpp_schema.example_library import AccumulatorState
-from rpp_py.lifecycle import CallbackResult, DeactivationResult
+from rpp_py.lifecycle import CallbackResult
 
 
 class AccumulatingProcessor(ScalarAccumulator):
@@ -32,10 +32,12 @@ class AccumulatingProcessor(ScalarAccumulator):
         self._active = True
         return CallbackResult()
 
-    def on_deactivate(self) -> DeactivationResult[AccumulatorState]:
+    def on_deactivate(self) -> CallbackResult:
         self._active = False
-        # Export an owned application value rather than a runtime/context object.
-        return DeactivationResult(state=AccumulatorState(total=self._total))
+        return CallbackResult()
+
+    def getState(self) -> AccumulatorState:
+        return AccumulatorState(total=self._total)
 
     def on_cleanup(self):
         self._active = False
