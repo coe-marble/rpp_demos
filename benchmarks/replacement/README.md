@@ -1,0 +1,24 @@
+# Runtime replacement in simulation
+
+Run `./run_all.sh` here for setup, the quick check, nominal cases and faults.
+Use `./setup.sh` for preparation alone, or `./run_all.sh --through nominal`
+to omit fault injection. See the [common launcher guide](../README.md) for
+options and output numbering.
+
+A C++ script drives two periodic RPP slots. One undergoes a lifecycle change
+while the other continues executing. The controller fixture uses identical PI
+arithmetic in native C++ and a Python component server.
+
+Preview a small matrix from this directory. Planning only prints JSON.
+
+```bash
+python3 run.py --plan --output /tmp/replacement-preview \
+  --case reference active stateful_cold stateful_warm in_flight \
+  --load-percent 0 50 --repeats 1 --cycles 3
+```
+
+See the [integration runbook](../../../../rpp_docs/docs/benchmarks/replacement.md)
+or [GitHub guide](https://github.com/coe-marble/rpp_docs/blob/develop/docs/benchmarks/replacement.md)
+for isolated preparation, builds, fault injection, metric definitions and limitations.
+The `external_loss` case deliberately exits its own Python component host.
+Unrecovered service and shutdown failures are preserved and produce a nonzero exit.

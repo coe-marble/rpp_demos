@@ -2,21 +2,22 @@
 
 import argparse
 from contextlib import ExitStack
-import importlib.metadata
 import json
 import math
 import os
 from pathlib import Path
-import platform
 import random
+import re
 import shutil
-import signal
 import subprocess
 import sys
 import time
 import uuid
 
-from measurement import PREFLIGHT_ATTEMPTS, write_json
+from measurement import write_json
+from process_support import (
+    await_phase, cpu_delta, cpu_snapshot, pause_between_blocks, results_directory, stop)
+from provenance import loaded_artifacts, run_environment
 from report import summarize, write_report
 
 
@@ -35,106 +36,6 @@ ROS_QOS_MODES = {
     "reliable": {"reliability": "reliable", "qos_depth": 64},
     "sensor": {"reliability": "best_effort", "qos_depth": 5},
 }
-
-
-def proc_tree(roots):
-    """Enumerate children from every thread, including RPP's RPC executor."""
-    pending = list(roots)
-    seen = set()
-    while pending:
-        pid = pending.pop()
-        if pid in seen:
-            continue
-        seen.add(pid)
-        for path in Path(f"/proc/{pid}/task").glob("*/children"):
-            try:
-                pending.extend(int(child) for child in path.read_text().split())
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-    return seen
-
-
-def cpu_snapshot(roots):
-    snapshot = {}
-    for pid in proc_tree(roots):
-        try:
-            text = Path(f"/proc/{pid}/stat").read_text()
-            fields = text[text.rfind(")") + 2:].split()
-            # Remaining fields start at Linux stat field 3 (state).
-            snapshot[(pid, int(fields[19]))] = {
-                "ticks": int(fields[11]) + int(fields[12]),
-                "parent_pid": int(fields[1]),
-                "command": text[text.find("(") + 1:text.rfind(")")],
-            }
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-    return snapshot
-
-
-def cpu_delta(before, after, elapsed):
-    complete = before.keys() == after.keys()
-    ticks_per_second = os.sysconf("SC_CLK_TCK")
-    processes = [{"pid": pid, "command": after[(pid, start)]["command"],
-                  "parent_pid": after[(pid, start)]["parent_pid"],
-                  "cpu_s": (after[(pid, start)]["ticks"] - before[(pid, start)]["ticks"]) / ticks_per_second}
-                 for pid, start in sorted(before.keys() & after.keys())]
-    total = sum(process["cpu_s"] for process in processes)
-    return {"complete": complete, "processes": processes,
-            "process_count": len(processes) if complete else None,
-            "cpu_s": total if complete else None,
-            "sample_window_s": elapsed, "percent_one_core": total * 100 / elapsed if complete else None,
-            "resolution_s": 1 / ticks_per_second,
-            "note": "Endpoint process tree changed during measurement" if not complete else ""}
-
-
-def stop(process):
-    # Each root owns a process group, including any RPP component servers.
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    try:
-        process.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    process.wait(timeout=3)
-
-
-def await_phase(path, processes, deadline):
-    while not path.exists():
-        for process in processes:
-            if process.poll() is not None:
-                raise RuntimeError(f"Endpoint {process.pid} exited ({process.returncode}); inspect worker.log/echo.log")
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Benchmark watchdog waiting for {path.name}")
-        time.sleep(0.005)
-
-
-def environment():
-    packages = {}
-    for package in ("rpp-common", "rpp-py", "rpp-plugin-registrator", "rpp-orchestrator", "pycapnp", "rclpy"):
-        try:
-            packages[package] = importlib.metadata.version(package)
-        except importlib.metadata.PackageNotFoundError:
-            packages[package] = None
-    result = {"platform": platform.platform(), "machine": platform.machine(),
-              "python": sys.version, "python_executable": sys.executable,
-              "logical_cpus": os.cpu_count(), "affinity": sorted(os.sched_getaffinity(0)),
-              "packages": packages,
-              "environment": {name: os.environ.get(name) for name in (
-                  "ROS_DISTRO", "RMW_IMPLEMENTATION", "ROS_DOMAIN_ID", "ROS_LOCALHOST_ONLY",
-                  "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE")}}
-    cpuinfo = Path("/proc/cpuinfo").read_text()
-    result["cpu_model"] = next((line.split(":", 1)[1].strip() for line in cpuinfo.splitlines()
-                                if line.startswith("model name")), None)
-    revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
-                              capture_output=True, text=True, check=False)
-    result["demos_revision"] = revision.stdout.strip() if revision.returncode == 0 else None
-    return result
 
 
 def command(config, config_path, args, *, echo=False):
@@ -175,44 +76,185 @@ def run_case(config, args):
             stack.callback(stop, process)
             processes.append(process)
         write_json(directory / "commands.json", commands)
-        await_phase(
-            directory / "ready.json", processes,
-            time.monotonic() + args.startup_timeout + args.warmup +
-            args.reply_timeout * PREFLIGHT_ATTEMPTS)
+        await_phase(directory / "ready.json", processes,
+                    time.monotonic() + args.startup_timeout + args.warmup + args.watchdog_slack)
+        ready = json.loads((directory / "ready.json").read_text(encoding="utf-8"))
+        if any(ready.get(key) != config[key] for key in ("version", "protocol", "buffer_policy")):
+            raise RuntimeError("Worker contract mismatch. Rebuild and source the benchmark package.")
+        if len(processes) == 2:
+            receiver = json.loads((directory / "receiver.json").read_text(encoding="utf-8"))
+            if any(receiver[key] != ready[key] for key in ("version", "protocol", "rmw")):
+                raise RuntimeError("ROS receiver has a different version, protocol or RMW")
         roots = [process.pid for process in processes]
+        write_json(directory / "artifacts.json", loaded_artifacts(roots))
         before = cpu_snapshot(roots)
         cpu_begin = time.monotonic()
         (directory / "go").touch()
-        await_phase(directory / "done.json", processes, time.monotonic() + args.duration + args.watchdog_slack)
+        await_phase(directory / "done.json", processes,
+                    time.monotonic() + args.duration + config["drain_s"] + args.watchdog_slack)
         after = cpu_snapshot(roots)
         cpu_elapsed = time.monotonic() - cpu_begin
-        write_json(directory / "cpu.json", cpu_delta(before, after, cpu_elapsed))
+        cpu = cpu_delta(before, after, cpu_elapsed)
+        cpu["sender_pid"] = processes[-1].pid
+        write_json(directory / "cpu.json", cpu)
         (directory / "release").touch()
-        worker = processes[-1]
-        worker.wait(timeout=args.startup_timeout)
-        if worker.returncode != 0:
-            raise RuntimeError(f"Worker exited {worker.returncode}; inspect worker.log")
-    return summarize(directory)
+        # A separate stream receiver exports its own trace after the snapshot.
+        exporting = processes if config["protocol"] == "stream" else processes[-1:]
+        for worker in exporting:
+            worker.wait(timeout=args.startup_timeout)
+            if worker.returncode != 0:
+                raise RuntimeError(f"Worker exited {worker.returncode}. Inspect worker.log and echo.log")
+    result = summarize(directory)
+    write_json(directory / "summary.json", result)
+    return result
+
+
+def validate_communication_state(args, parser):
+    if not args.state:
+        parser.error("RPP requires --state pointing to the directory created by communication/prepare.py")
+    manifest = args.state.expanduser().resolve() / "state.json"
+    try:
+        state = json.loads(manifest.read_text(encoding="utf-8"))
+        scripts = state["scripts"]
+        # Both suites have a python_native script. Only the communication
+        # script has a source endpoint, so checking its name alone is unsafe.
+        for case in args.case:
+            sender, receiver, placement = CASES[case]
+            name = f"{sender}_{placement}"
+            if name not in scripts:
+                raise ValueError(f"Missing script '{name}'")
+            script = json.loads(Path(scripts[name]).read_text(encoding="utf-8"))
+            slots = ("source", "responder") if placement == "native" else ("source",)
+            for slot in slots:
+                if script["Spec"].get(slot) != "communication_benchmarks::Endpoint":
+                    raise ValueError(f"{name} requires a communication endpoint in slot '{slot}'")
+            if placement == "subprocess" and receiver not in state["responders"]:
+                raise ValueError(f"Missing {receiver} responder")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        parser.error(f"Cannot use {manifest} for communication benchmarks ({error}). "
+                     "Pass --state from communication/prepare.py. The execution suite uses a different state.")
+
+
+def variants(args, parser):
+    # Sensor QoS describes a one-way workload. It never adds a best-effort
+    # echo to an RPC table or duplicates the reliable RPP baseline.
+    reliable = "reliable" in args.ros_qos
+    protocols = args.ros_protocol
+    if protocols is None:
+        protocols = ["service", "topics"] if reliable else []
+        if "sensor" in args.ros_qos:
+            protocols.append("stream")
+    if not reliable and any(protocol != "stream" for protocol in protocols):
+        parser.error("Request/reply requires reliable QoS")
+    if "sensor" in args.ros_qos and "stream" not in protocols:
+        parser.error("Sensor QoS requires the stream protocol")
+    request_reply = any(protocol != "stream" for protocol in protocols)
+    backends = args.backend or (["rpp", "ros2"] if request_reply else ["ros2"])
+    if "rpp" in backends and not request_reply:
+        parser.error("The RPP endpoint exposes request/reply only. Use --backend ros2 for streams")
+    if "rpp" in backends and not args.plan:
+        validate_communication_state(args, parser)
+    choices = []
+    if "rpp" in backends:
+        choices.append(("rpp", "rpc", {}))
+    if "ros2" in backends:
+        for protocol in protocols:
+            modes = ["reliable"]
+            if protocol == "stream":
+                modes = args.ros_qos if args.ros_protocol else ["sensor"]
+            for mode in modes:
+                qos = dict(ROS_QOS_MODES[mode], ros_qos=mode)
+                if protocol == "service":
+                    qos["qos_depth"] = 10  # Default ROS services profile.
+                choices.append(("ros2", protocol, qos))
+    return choices
+
+
+def workloads(args, parser):
+    profiles = json.loads(args.profiles.read_text(encoding="utf-8"))
+    selected = args.profile or list(profiles)
+    if not selected:
+        parser.error("Select at least one profile")
+    for name in selected:
+        if name not in profiles or not re.fullmatch(r"[a-zA-Z0-9_.-]+", name):
+            parser.error(f"Invalid or unknown profile {name}")
+        size = profiles[name].get("payload_bytes")
+        if type(size) is not int or not 0 <= size <= 64 * 1024 * 1024:
+            parser.error(f"{name} requires an integer payload_bytes between 0 and 64 MiB")
+        for rate in args.rate_hz or [profiles[name].get("rate_hz")]:
+            if (type(rate) not in (int, float) or not math.isfinite(rate)
+                    or not 0 < rate <= 1e6 or rate * args.duration > 10_000_000):
+                parser.error(f"{name} requires positive Hz up to 1 MHz and at most 10M slots")
+            yield name, size, float(rate)
+
+
+def make_plan(args, parser, output):
+    methods = variants(args, parser)
+    loads = list(workloads(args, parser))
+    randomizer = random.Random(args.seed)
+    cpp_server = shutil.which(args.cpp_rpp) or args.cpp_rpp
+    state = str(args.state.expanduser().resolve() / "state.json") if args.state else None
+    plan = []
+    for repeat in range(1, args.repeats + 1):
+        block = []
+        for case in args.case:
+            sender, receiver, placement = CASES[case]
+            for name, size, rate in loads:
+                for policy in args.buffer_policy:
+                    for backend, method, qos in methods:
+                        protocol = "direct" if backend == "rpp" and placement == "native" else method
+                        drain = args.drain if protocol == "stream" else 0
+                        label = f"{backend}-{protocol}-{qos.get('ros_qos', 'default')}"
+                        directory = f"{label}-{case}-{name}-{rate}Hz-{policy}-{repeat}"
+                        config = dict(
+                            version=2, backend=backend, protocol=protocol, case=case, profile=name,
+                            payload_bytes=size, rate_hz=rate, buffer_policy=policy, repeat=repeat,
+                            sender=sender, receiver=receiver, placement=placement,
+                            duration_s=args.duration, warmup_s=args.warmup, drain_s=drain,
+                            startup_timeout_s=args.startup_timeout, watchdog_slack_s=args.watchdog_slack,
+                            reply_timeout_s=None if protocol == "stream" else args.reply_timeout,
+                            receiver_timeout_s=(2 * args.startup_timeout + args.warmup + args.duration
+                                                + drain + 2 * args.watchdog_slack),
+                            cpp_server=cpp_server, python_server=str(ROOT / "python_server.py"),
+                            topic="/rpp_benchmark_" + uuid.uuid4().hex,
+                            state=state, directory=str(output / directory), **qos)
+                        block.append(config)
+                        if protocol == "rpc" and sender == "python":
+                            config["reply_access"] = "bytes"
+                            if args.include_python_view:
+                                block.append(dict(config, reply_access="view",
+                                                  directory=str(output / (directory + "-view"))))
+        randomizer.shuffle(block)
+        plan.extend(block)
+    return plan
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, help="Directory created by prepare.py; needed for RPP")
-    parser.add_argument("--output", type=Path, required=True, help="New results directory")
-    parser.add_argument("--backend", nargs="+", choices=("rpp", "ros2"), default=["rpp", "ros2"])
+    parser.add_argument("--output", type=Path, required=True, help="Results directory, numbered if taken")
+    parser.add_argument("--backend", nargs="+", choices=("rpp", "ros2"))
     parser.add_argument("--case", nargs="+", choices=tuple(CASES), default=list(CASES))
     parser.add_argument("--profiles", type=Path, default=ROOT / "profiles.json")
     parser.add_argument("--profile", nargs="+", help="Profile names; default: every profile")
-    parser.add_argument("--rate-hz", type=float, help="Override the requested exchange rate for selected profiles")
+    parser.add_argument("--rate-hz", type=float, nargs="+", help="Sweep these rates for each selected payload")
+    parser.add_argument("--include-python-view", action="store_true",
+                        help="Also validate RPP Python RPC responses through a borrowed pycapnp view")
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--block-cooldown", type=float, default=0,
+                        help="Idle seconds between complete randomized repetition blocks")
     parser.add_argument("--duration", type=float, default=10)
     parser.add_argument("--warmup", type=float, default=2)
-    parser.add_argument("--reply-timeout", type=float, default=2)
+    parser.add_argument("--reply-timeout", type=float, default=2,
+                        help="Non-preemptive reply budget in seconds, scored for both backends")
+    parser.add_argument("--drain", type=float, default=0.2, help="Stream drain in seconds")
+    parser.add_argument("--buffer-policy", nargs="+", choices=("reuse", "fresh"), default=["reuse"])
+    parser.add_argument("--ros-protocol", nargs="+", choices=("service", "topics", "stream"),
+                        help="Defaults to services and topic echoes for reliable, streams for sensor")
     parser.add_argument("--startup-timeout", type=float, default=30)
     parser.add_argument("--watchdog-slack", type=float, default=15)
     parser.add_argument("--ros-qos", nargs="+", choices=tuple(ROS_QOS_MODES),
-                        default=tuple(ROS_QOS_MODES),
-                        help="ROS QoS modes to measure; defaults to reliable and sensor")
+                        default=["reliable"], help="Sensor QoS is only used for one-way streams")
     parser.add_argument("--cpp-rpp", default="rpp_bench_rpp_cpp")
     parser.add_argument("--cpp-ros", default="rpp_bench_ros_cpp")
     parser.add_argument("--seed", type=int, default=17)
@@ -225,71 +267,52 @@ def main():
             parser.error(f"{name} must be positive and finite")
     if not math.isfinite(args.warmup) or args.warmup < 0 or args.repeats < 1:
         parser.error("warmup must be nonnegative and repeats must be positive")
-    if len(args.ros_qos) != len(set(args.ros_qos)):
-        parser.error("Each --ros-qos mode may be selected only once")
-    if "rpp" in args.backend and args.state is None:
-        parser.error("--state is required for RPP cases")
-    profiles = json.loads(args.profiles.read_text(encoding="utf-8"))
-    selected = args.profile or list(profiles)
-    for name in selected:
-        if name not in profiles:
-            parser.error(f"Unknown profile: {name}")
-        profile = profiles[name]
-        if args.rate_hz is not None:
-            profile["rate_hz"] = args.rate_hz
-        if not isinstance(profile.get("payload_bytes"), int) or not 0 <= profile["payload_bytes"] <= 64 * 1024 * 1024:
-            parser.error(f"{name}: payload_bytes must be an integer between 0 and 64 MiB")
-        if not isinstance(profile.get("rate_hz"), (int, float)) or not math.isfinite(profile["rate_hz"]) or not 0 < profile["rate_hz"] <= 1e6:
-            parser.error(f"{name}: rate_hz must be positive and at most 1 MHz")
-        if profile["rate_hz"] * args.duration > 10_000_000:
-            parser.error(f"{name}: more than ten million raw samples per case; reduce duration or rate")
-    output = args.output.expanduser().resolve()
-    plan = []
-    for backend in args.backend:
-        for case in args.case:
-            sender, receiver, placement = CASES[case]
-            for name in selected:
-                # RPP has one reliable transport, so it is measured once. Each
-                # ROS QoS mode is then compared with that same RPP baseline.
-                qos_modes = args.ros_qos if backend == "ros2" else (None,)
-                for ros_qos in qos_modes:
-                    for repeat in range(1, args.repeats + 1):
-                        config = dict(
-                            profiles[name], backend=backend, case=case, profile=name, repeat=repeat,
-                            sender=sender, receiver=receiver, placement=placement,
-                            duration_s=args.duration, warmup_s=args.warmup,
-                            startup_timeout_s=args.startup_timeout, reply_timeout_s=args.reply_timeout,
-                            cpp_server=shutil.which(args.cpp_rpp) or args.cpp_rpp,
-                            python_server=str(ROOT / "python_server.py"),
-                            topic="/rpp_benchmark_" + uuid.uuid4().hex,
-                            state=str(args.state.expanduser().resolve() / "state.json") if args.state else None,
-                            directory=str(output / (
-                                f"{backend}-{case}-{name}-{ros_qos + '-' if ros_qos else ''}{repeat}")))
-                        if ros_qos:
-                            config.update(ros_qos=ros_qos, **ROS_QOS_MODES[ros_qos])
-                        plan.append(config)
-    random.Random(args.seed).shuffle(plan)
+    for name in ("drain", "block_cooldown"):
+        if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
+            parser.error(f"{name} must be nonnegative and finite")
+    for name in ("backend", "case", "profile", "rate_hz", "ros_protocol", "ros_qos", "buffer_policy"):
+        values = getattr(args, name)
+        if values and len(set(values)) != len(values):
+            parser.error(f"Repeated {name} values would duplicate a condition")
+    output = args.output.expanduser().absolute()
+    plan = make_plan(args, parser, output)
+    if args.include_python_view and not any(case.get("reply_access") == "view" for case in plan):
+        parser.error("--include-python-view needs an RPP subprocess case with a Python sender")
     if args.plan:
+        results_directory(output, plan, preview=True)
         print(json.dumps(plan, indent=2))
         return
-    output.mkdir(parents=True, exist_ok=False)
-    write_json(output / "environment.json", environment())
+    metadata = run_environment(args, plan)
+    if args.include_python_view:
+        # Earlier releases leak the owner for each get_data_as_view() call.
+        from packaging.version import Version
+        installed = metadata["packages"]["pycapnp"]
+        if not installed or Version(installed) < Version("2.3.0"):
+            parser.error("--include-python-view requires pycapnp 2.3.0 or later")
+    output = results_directory(output, plan)
+    print(f"Results directory {output}", flush=True)
+    write_json(output / "environment.json", metadata)
     write_json(output / "plan.json", plan)
     results, failures = [], []
     for index, config in enumerate(plan, 1):
         qos_label = f" {config['ros_qos']}" if config.get("ros_qos") else ""
-        label = f"{config['backend']} {config['case']} {config['profile']}{qos_label} #{config['repeat']}"
+        access = f" {config['reply_access']}" if config.get("reply_access") else ""
+        label = (f"{config['backend']} {config['protocol']}{access}{qos_label} {config['case']} "
+                 f"{config['profile']} {config['rate_hz']:g} Hz {config['buffer_policy']} #{config['repeat']}")
         print(f"[{index}/{len(plan)}] {label}", flush=True)
         try:
             result = run_case(config, args)
             results.append(result)
             if result["successful"] == 0:
-                failures.append({"config": config, "error": "No successful measured replies"})
+                failures.append({"config": config, "error": "No successful measured deliveries"})
         except Exception as error:
             failures.append({"config": config, "error": str(error)})
             print(f"  FAILED: {error}", file=sys.stderr, flush=True)
         write_json(output / "failures.json", failures)
+        if index < len(plan) and plan[index]["repeat"] == config["repeat"]:
+            continue
         write_report(output, results)
+        pause_between_blocks(plan, index, args.block_cooldown)
     print(f"Results: {output / 'report.html'} (Markdown: {output / 'report.md'})")
     if failures:
         raise SystemExit(1)

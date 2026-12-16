@@ -1,0 +1,107 @@
+"""Prepare isolated fixtures and incrementally build the selected benchmark package."""
+
+import argparse
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+
+HERE = Path(__file__).resolve().parent
+# Run the deliberate external-host loss last, after ordinary measurements.
+PACKAGES = {
+    "execution": "rpp_execution_benchmarks",
+    "communication": "rpp_communication_benchmarks",
+    "costmap_buffers": "rpp_costmap_buffer_benchmark",
+    "replacement": "rpp_replacement_benchmarks",
+}
+SCHEMAS = {"execution": "stage", "communication": "transport", "replacement": "regulator"}
+
+
+def default_root(suite):
+    names = {"all": "benchmarks", "communication": "communication-v2", "costmap_buffers": "costmap-buffers"}
+    return Path.home() / ".cache" / ("rpp-" + names.get(suite, suite))
+
+
+def suite_root(suite, master_root):
+    # With no override, reuse existing standalone installations.
+    return master_root / suite if master_root else default_root(suite)
+
+
+def workspace_setup():
+    if os.environ.get("RPP_WORKSPACE_SETUP"):
+        return Path(os.environ["RPP_WORKSPACE_SETUP"]).expanduser().absolute()
+    for parent in HERE.parents:
+        setup = parent / "install/setup.bash"
+        if setup.is_file():
+            return setup
+    # Standalone checkouts can also use an already sourced RPP overlay.
+    return ""
+
+
+def has_costmap_headers(directory):
+    wrapper = directory / "rpp_schema/rpp_interfaces/CostmapSnapshot.hpp"
+    schemas = ("rpp_interfaces/map/costmap", "rpp_interfaces/common/constants", "rpp_common/anot")
+    return (wrapper.is_file() and "construct_with_borrowed" in wrapper.read_text(encoding="utf-8")
+            and all((directory / f"capnp_gen/{schema}.capnp.c++").is_file() for schema in schemas))
+
+
+def setup(suite, root, preview):
+    directory = HERE / suite
+    state = root / "state"
+    prefix = workspace_setup()
+
+    def run(*command):
+        print(shlex.join([str(arg) for arg in command]), flush=True)
+        if not preview:
+            subprocess.run(["bash", HERE / "with_environment.sh", prefix, *command], check=True)
+
+    print(f"Preparing {suite} under {root}", flush=True)
+    if suite == "costmap_buffers":
+        source = directory
+        registry = Path(os.environ.get("RPP_HOME") or Path.home() / ".rpp").expanduser()
+        headers = Path(os.environ.get("RPP_INTERFACES_CPP_DIR") or registry / "interfaces/cpp").expanduser()
+        if not has_costmap_headers(headers):
+            # Generate missing interfaces in the benchmark cache only.
+            headers = state / "home/interfaces/cpp"
+            if not has_costmap_headers(headers):
+                run("python3", directory / "prepare.py", "--state", state)
+        generated = f"-DRPP_INTERFACES_CPP_DIR={headers.absolute()}"
+    else:
+        source = directory / "ros2"
+        if not state.exists():
+            run("python3", directory / "prepare.py", "--state", state)
+        if not preview:
+            schema = state / "home/interfaces/cpp/capnp_gen" / f"{suite}_benchmarks" / (
+                SCHEMAS[suite] + ".capnp.c++")
+            if not (state / "state.json").is_file() or not schema.is_file():
+                raise SystemExit(f"Incomplete or mismatched {suite} state at {state}. "
+                                 "Select a fresh --root to prepare this suite.")
+        generated = f"-DRPP_BENCH_HOME={state / 'home'}"
+
+    run("colcon", "--log-base", root / "log", "build", "--base-paths", source,
+        "--build-base", root / "build", "--install-base", root / "install",
+        "--packages-select", PACKAGES[suite], "--cmake-args", "-DBUILD_TESTING=OFF",
+        "-DCMAKE_BUILD_TYPE=Release", generated)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("suite", choices=["all", *PACKAGES])
+    parser.add_argument("--root", type=Path, help="Cache directory (one child per suite for the master)")
+    parser.add_argument("--dry-run", action="store_true", help="Print setup steps without changing files")
+    args = parser.parse_args()
+    root = args.root.expanduser().absolute() if args.root else None
+    if args.suite == "all":
+        for suite in PACKAGES:
+            setup(suite, suite_root(suite, root), args.dry_run)
+    else:
+        setup(args.suite, root or default_root(args.suite), args.dry_run)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)

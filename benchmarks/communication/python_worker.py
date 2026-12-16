@@ -2,13 +2,29 @@
 
 import argparse
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import csv
 import json
 import os
 from pathlib import Path
+import threading
 import time
 
-from measurement import measure
+from measurement import WARMUP_SEQUENCE, measure, wait_file, write_json
+
+
+def validate(message, sequence, expected_payload, use_view=False):
+    # Keep the response alive until the borrowed field has been checked.
+    # A missing view API must fail the diagnostic, never fall back to a copy.
+    payload = message.get_data_as_view("payload") if use_view else message.payload
+    valid = message.sequence == sequence and len(payload) == len(expected_payload)
+    if sequence == 0:
+        valid = valid and payload == expected_payload
+    elif payload:
+        valid = valid and payload[0] == 0x5a and payload[-1] == 0x5a
+    if not valid:
+        raise RuntimeError("Response sequence/payload mismatch")
 
 
 def rpp(config):
@@ -61,29 +77,178 @@ def rpp(config):
             # Shutdown closes the host and its managed lifecycle outside timing.
 
         from rpp_plugin_types.communication_benchmarks import Endpoint
-        expected_payload = b"\x5a" * config["payload_bytes"]
-        packet = Endpoint.Packet(sequence=0, payload=expected_payload)
+        size = config["payload_bytes"]
+        fresh = config["buffer_policy"] == "fresh"
+        use_view = config.get("reply_access") == "view"
+        expected_payload = b"\x5a" * size
+        prepared = Endpoint.Packet(sequence=0, payload=expected_payload)
         schema = get_struct_class("communication_benchmarks", "Packet")
-        serialized_bytes = len(schema.new_message(**packet.as_dict()).to_bytes())
+        serialized_bytes = len(schema.new_message(**prepared.as_dict()).to_bytes())
 
-        def exchange(sequence, full=False):
+        def exchange(sequence):
+            packet = Endpoint.Packet(sequence=0, payload=b"\x5a" * size) if fresh else prepared
             packet.sequence = sequence
-            # The source plugin originates the frame; the script passes it to
-            # the responder. Both dispatches are included in round-trip timing.
-            response = responder.exchange(source.exchange(packet))
-            # A remote Data accessor materializes bytes: access once and reuse.
-            received_payload = response.payload
-            valid = (response.sequence == sequence and len(received_payload) == len(expected_payload)
-                    and (received_payload == expected_payload if full else
-                         (not received_payload or
-                          (received_payload[0] == 0x5a and received_payload[-1] == 0x5a))))
-            if not valid:
-                raise RuntimeError("RPP response sequence/payload mismatch")
+            # The script includes both source and responder dispatches.
+            validate(responder.exchange(source.exchange(packet)), sequence, expected_payload, use_view)
             return True
 
-        measure(config, exchange, serialized_bytes, full_validation=lambda: exchange(0, True),
-                metadata={"transport": "direct_plugin_calls" if placement == "native"
-                          else "capnp_rpc_tcp_loopback"})
+        transport = "direct_plugin_calls" if placement == "native" else "capnp_rpc_tcp_loopback"
+        measure(config, exchange, serialized_bytes, full_validation=lambda: exchange(0),
+                metadata={"reply_access": config.get("reply_access"), "transport": transport})
+
+
+def measure_ros(config, packet_type, send):
+    from rclpy.serialization import serialize_message
+    from rclpy.utilities import get_rmw_implementation_identifier
+
+    size = config["payload_bytes"]
+    fresh = config["buffer_policy"] == "fresh"
+
+    def prepare():
+        return packet_type(sequence=0, payload=array("B", [0x5a]) * size)
+
+    prepared = prepare()
+    expected_payload = prepared.payload
+    streaming = config["protocol"] == "stream"
+
+    def exchange(sequence):
+        packet = prepare() if fresh else prepared
+        packet.sequence = sequence
+        response = send(packet)
+        if streaming:
+            return response
+        validate(response, sequence, expected_payload)
+        return True
+
+    transport = "rclpy_same_process_rmw" if config["placement"] == "native" else "rmw_inter_process"
+    measure(config, exchange, len(serialize_message(prepared)), full_validation=lambda: exchange(0),
+            metadata={"transport": "rmw_service" if config["protocol"] == "service" else transport,
+                      "rmw": get_rmw_implementation_identifier()})
+
+
+def ros_service(config, executor, sender, receiver):
+    from rpp_communication_benchmarks.srv import Echo
+
+    name = config["topic"] + "/echo"
+
+    def respond(request, response):
+        response.sequence = request.sequence
+        response.payload = request.payload
+        return response
+
+    if receiver:
+        receiver.create_service(Echo, name, respond)
+    if not sender:
+        executor.spin()
+        return
+    client = sender.create_client(Echo, name)
+    if not client.wait_for_service(timeout_sec=config["startup_timeout_s"]):
+        raise TimeoutError("Service discovery timed out")
+
+    def call(request):
+        future = client.call_async(request)
+        executor.spin_until_future_complete(future)
+        return future.result()
+
+    measure_ros(config, Echo.Request, call)
+
+
+def wait_for_match(config, publisher, replies=None):
+    deadline = time.monotonic() + config["startup_timeout_s"]
+    while (not publisher.get_subscription_count() or
+           (replies is not None and not replies.get_publisher_count())):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("ROS endpoint discovery timed out")
+        time.sleep(0.01)
+
+
+def ros_topics(config, executor, sender, receiver, qos):
+    from rpp_communication_benchmarks.msg import Packet
+
+    request_topic = config["topic"] + "/request"
+    reply_topic = config["topic"] + "/reply"
+    if receiver:
+        echo = receiver.create_publisher(Packet, reply_topic, qos)
+        receiver.create_subscription(Packet, request_topic, echo.publish, qos)
+    if not sender:
+        executor.spin()
+        return
+    received = None
+
+    def receive(message):
+        nonlocal received
+        received = message
+
+    publisher = sender.create_publisher(Packet, request_topic, qos)
+    replies = sender.create_subscription(Packet, reply_topic, receive, qos)
+    wait_for_match(config, publisher, replies)
+
+    def send(packet):
+        nonlocal received
+        received = None
+        publisher.publish(packet)
+        # One outstanding exchange. Late replies count against the same
+        # non-preemptive deadline as synchronous RPP calls.
+        while received is None:
+            executor.spin_once()
+        return received
+
+    measure_ros(config, Packet, send)
+
+
+def ros_stream(config, executor, sender, receiver, qos):
+    from rpp_communication_benchmarks.msg import Packet
+
+    topic = config["topic"] + "/frames"
+    directory = Path(config["directory"])
+    probe = directory / "probe.json"
+    arrivals = []
+    stop = threading.Event()
+
+    def receive(frame):
+        timestamp = time.monotonic_ns()
+        validate(frame, frame.sequence, expected_payload)
+        if frame.sequence == 0:
+            write_json(probe, {"valid": True})
+        elif frame.sequence < WARMUP_SEQUENCE:
+            arrivals.append((frame.sequence, timestamp))
+
+    def listen():
+        while not stop.is_set():
+            executor.spin_once(timeout_sec=0.01)
+
+    def send(packet):
+        publisher.publish(packet)
+        if packet.sequence != 0:
+            return True
+        # Only the full-payload probe waits for the receiver.
+        try:
+            wait_file(probe, timeout=0.1)
+            return True
+        except TimeoutError:
+            return False
+
+    if receiver:
+        expected_payload = array("B", [0x5a]) * config["payload_bytes"]
+        receiver.create_subscription(Packet, topic, receive, qos)
+    if sender:
+        publisher = sender.create_publisher(Packet, topic, qos)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        listener = pool.submit(listen) if receiver else None
+        try:
+            if sender:
+                wait_for_match(config, publisher)
+                measure_ros(config, Packet, send)
+            else:
+                wait_file(directory / "release", timeout=config["receiver_timeout_s"])
+        finally:
+            stop.set()
+        if listener:
+            listener.result()
+            with (directory / "received.csv").open("w", newline="", encoding="utf-8") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(("sequence", "received_ns"))
+                writer.writerows(arrivals)
 
 
 def ros(config, echo_only):
@@ -91,82 +256,39 @@ def ros(config, echo_only):
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
-    from rclpy.serialization import serialize_message
-    from rpp_communication_benchmarks.msg import Packet
 
     rclpy.init(args=[])
     executor = SingleThreadedExecutor()
     nodes = []
-    qos = QoSProfile(depth=config["qos_depth"],
-                     reliability=ReliabilityPolicy.RELIABLE if config["reliability"] == "reliable"
-                     else ReliabilityPolicy.BEST_EFFORT,
-                     durability=DurabilityPolicy.VOLATILE)
-    request_topic = config["topic"] + "/request"
-    reply_topic = config["topic"] + "/reply"
 
-    def add_echo():
-        node = Node("benchmark_echo")
-        publisher = node.create_publisher(Packet, reply_topic, qos)
-        subscription = node.create_subscription(Packet, request_topic, publisher.publish, qos)
-        nodes.append(node)
-        executor.add_node(node)
-        return publisher, subscription
+    def node(name):
+        endpoint = Node(name)
+        nodes.append(endpoint)
+        executor.add_node(endpoint)
+        return endpoint
 
     try:
+        sender = None if echo_only else node("benchmark_source")
+        receiver = (node("benchmark_receiver")
+                    if echo_only or config["placement"] == "native" else None)
         if echo_only:
-            add_echo()
-            executor.spin()
-            return
-        sender = Node("benchmark_source")
-        nodes.append(sender)
-        executor.add_node(sender)
-        publisher = sender.create_publisher(Packet, request_topic, qos)
-        received = [None]
-
-        def receive(message):
-            received[0] = message
-
-        subscription = sender.create_subscription(Packet, reply_topic, receive, qos)
-        if config["placement"] == "native":
-            add_echo()
-        deadline = time.monotonic() + config["startup_timeout_s"]
-        while publisher.get_subscription_count() == 0 or sender.count_publishers(reply_topic) == 0:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("ROS endpoint discovery timed out")
-            executor.spin_once(timeout_sec=0.01)
-        expected_payload = array("B", [0x5a]) * config["payload_bytes"]
-        packet = Packet(sequence=0, payload=expected_payload)
-        serialized_bytes = len(serialize_message(packet))
-
-        def exchange(sequence, full=False):
-            received[0] = None
-            packet.sequence = sequence
-            publisher.publish(packet)
-            until = time.monotonic() + config["reply_timeout_s"]
-            while time.monotonic() < until:
-                executor.spin_once(timeout_sec=max(0.0, until - time.monotonic()))
-                response = received[0]
-                if response is not None and response.sequence == sequence:
-                    received_payload = response.payload
-                    if len(received_payload) != len(expected_payload):
-                        raise RuntimeError("ROS payload length mismatch")
-                    valid = (received_payload == expected_payload if full else
-                             (not received_payload or
-                              (received_payload[0] == 0x5a and received_payload[-1] == 0x5a)))
-                    if not valid:
-                        raise RuntimeError("ROS payload corruption")
-                    return True
-            return False
-
-        from rclpy.utilities import get_rmw_implementation_identifier
-        measure(config, exchange, serialized_bytes, full_validation=lambda: exchange(0, True),
-                metadata={"transport": "rclpy_same_process_rmw" if config["placement"] == "native"
-                          else "rmw_inter_process", "rmw": get_rmw_implementation_identifier()})
+            from rclpy.utilities import get_rmw_implementation_identifier
+            write_json(Path(config["directory"]) / "receiver.json", {
+                "version": 2, "protocol": config["protocol"], "rmw": get_rmw_implementation_identifier()})
+        if config["protocol"] == "service":
+            ros_service(config, executor, sender, receiver)
+        else:
+            qos = QoSProfile(depth=config["qos_depth"],
+                             reliability=ReliabilityPolicy.RELIABLE
+                             if config["reliability"] == "reliable" else ReliabilityPolicy.BEST_EFFORT,
+                             durability=DurabilityPolicy.VOLATILE)
+            run = ros_stream if config["protocol"] == "stream" else ros_topics
+            run(config, executor, sender, receiver, qos)
     finally:
         executor.shutdown()
-        for node in reversed(nodes):
-            node.destroy_node()
-        rclpy.shutdown()
+        for endpoint in reversed(nodes):
+            endpoint.destroy_node()
+        rclpy.try_shutdown()
 
 
 def main():

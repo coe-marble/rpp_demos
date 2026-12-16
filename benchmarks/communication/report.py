@@ -1,289 +1,91 @@
-"""Summarize raw samples without hiding failures or averaging worst times."""
+"""Report reliable exchanges and one-way streams separately from raw evidence."""
 
 import argparse
 import csv
 import html
 import json
-import math
 from pathlib import Path
 
 from measurement import write_json
+from process_support import results_directory
+from summaries import aggregate, protocol, read_json, summarize
 
 
-def percentile(sorted_values, fraction):
-    if not sorted_values:
-        return None
-    return sorted_values[max(0, math.ceil(len(sorted_values) * fraction) - 1)]
+def experiment(config):
+    if protocol(config) == "stream":
+        return "One-way streams"
+    if config.get("ros_qos") == "sensor":
+        return "Historical best-effort stop-and-wait echoes"
+    if config["placement"] == "native":
+        return "Single-process architectures"
+    return "Reliable request/reply"
 
 
-def distribution(values):
-    values.sort()
-    mean = math.fsum(values) / len(values) if values else None
-    squared_deviations = math.fsum((value - mean) ** 2 for value in values)
-    return {"samples": len(values), "min_us": values[0] if values else None,
-            "mean_us": mean,
-            "stddev_us": math.sqrt(squared_deviations / (len(values) - 1)) if len(values) > 1 else None,
-            "p50_us": percentile(values, 0.5), "p95_us": percentile(values, 0.95),
-            "p99_us": percentile(values, 0.99), "p999_us": percentile(values, 0.999),
-            "max_us": values[-1] if values else None}
+def method(config):
+    kind = protocol(config)
+    if kind == "direct":
+        return "RPP direct"
+    if kind == "rpc":
+        return "RPP RPC · view" if config.get("reply_access") == "view" else "RPP RPC"
+    label = {"topics": "topic echo", "service": "service", "stream": "stream"}[kind]
+    qos = config.get("reliability", config.get("ros_qos", "unknown"))
+    return f"ROS {label} · {qos} · depth {config.get('qos_depth', '?')}"
 
 
-def summarize(directory):
-    config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
-    timing = json.loads((directory / "done.json").read_text(encoding="utf-8"))
-    ready = json.loads((directory / "ready.json").read_text(encoding="utf-8"))
-    cpu = json.loads((directory / "cpu.json").read_text(encoding="utf-8"))
-    cpu["process_count"] = len(cpu["processes"]) if cpu["complete"] else None
-    elapsed = timing["elapsed_s"]
-    latencies, scheduled_latencies, latenesses = [], [], []
-    misses = timing["trailing_missed"]
-    attempts = 0
-    timeouts = 0
-    with (directory / "samples.csv").open(newline="", encoding="utf-8") as stream:
-        for row in csv.DictReader(stream):
-            attempts += 1
-            misses += int(row["missed_before"])
-            if int(row["ok"]) == 0:
-                timeouts += 1
-                continue
-            latencies.append((int(row["end_ns"]) - int(row["start_ns"])) / 1000)
-            scheduled_latencies.append((int(row["end_ns"]) - int(row["scheduled_ns"])) / 1000)
-            latenesses.append((int(row["start_ns"]) - int(row["scheduled_ns"])) / 1000)
-    successful = len(latencies)
-    if attempts != timing["attempts"]:
-        raise ValueError(f"Incomplete sample export in {directory}")
-    result = {
-        "case": config["case"], "backend": config["backend"], "profile": config["profile"],
-        "repeat": config["repeat"], "sender": config["sender"], "receiver": config["receiver"],
-        "placement": config["placement"], "payload_bytes": config["payload_bytes"],
-        "serialized_message_bytes": ready["serialized_message_bytes"], "endpoint": ready,
-        "requested_rate_hz": config["rate_hz"],
-        "offered_hz": config["rate_hz"], "elapsed_s": elapsed, "attempts": attempts,
-        "successful": successful, "reply_timeouts": timeouts, "missed_schedule_slots": misses,
-        "achieved_hz": successful / elapsed,
-        "schedule_completion_fraction": successful / (attempts + misses) if attempts + misses else 0,
-        "round_trip": distribution(latencies), "scheduled_round_trip": distribution(scheduled_latencies),
-        "send_lateness": distribution(latenesses),
-        "application_bandwidth_Bps": successful * config["payload_bytes"] * 2 / elapsed,
-        "serialized_equivalent_bandwidth_Bps": successful * ready["serialized_message_bytes"] * 2 / elapsed,
-        "cpu": cpu,
-        "cpu_us_per_successful_exchange": (
-            cpu["cpu_s"] * 1e6 / successful
-            if cpu.get("cpu_s") is not None and successful else None),
-        "configuration": {key: config.get(key) for key in (
-            "case", "profile", "repeat", "sender", "receiver", "placement",
-            "payload_bytes", "rate_hz", "duration_s", "warmup_s", "ros_qos", "reliability",
-            "qos_depth", "reply_timeout_s", "startup_timeout_s")},
-    }
-    write_json(directory / "summary.json", result)
-    return result
-
-
-def scenario_metadata(record):
-    config = record.get("configuration", record)
-    return {"case": config["case"], "profile": config["profile"], "repeat": config["repeat"],
-            "sender": config["sender"], "receiver": config["receiver"],
-            "placement": config["placement"], "payload_bytes": config["payload_bytes"],
-            "requested_hz": config.get("rate_hz", record.get("offered_hz")),
-            "duration_s": config.get("duration_s"), "warmup_s": config.get("warmup_s"),
-            "ros_qos": config.get("ros_qos"), "reliability": config.get("reliability"),
-            "qos_depth": config.get("qos_depth"),
-            "reply_timeout_s": config.get("reply_timeout_s")}
-
-
-RESULT_COLUMNS = ("rpp", "ros_reliable", "ros_sensor")
+def scenario_metadata(config):
+    metadata = {key: config.get(key) for key in (
+        "profile", "case", "repeat", "sender", "receiver", "placement", "payload_bytes",
+        "duration_s", "warmup_s", "reply_timeout_s", "drain_s", "startup_timeout_s", "watchdog_slack_s")}
+    metadata.update(requested_hz=config["rate_hz"], experiment=experiment(config),
+                    version=config.get("version", 1), buffer_policy=config.get("buffer_policy", "legacy"))
+    return metadata
 
 
 def pair_results(root, results):
-    """Collect one RPP baseline and both ROS QoS variants for each scenario."""
-    qos_keys = ("ros_qos", "reliability", "qos_depth")
+    """Match only equivalent workloads and retain missing runs from the plan."""
     groups = {}
 
-    def group_for(record):
-        metadata = scenario_metadata(record)
-        base = {key: value for key, value in metadata.items() if key not in qos_keys}
-        key = tuple(base.values())
-        return groups.setdefault(key, {
-            "scenario": base,
-            "rpp": None,
-            "rpp_planned": False,
-            "rpp_failure": None,
-            "ros2": {},
-            "ros2_planned": set(),
-            "ros2_failures": {},
-            "qos": {},
-        })
+    def register(config, result=None, error=None):
+        metadata = scenario_metadata(config)
+        key = tuple(metadata.values())
+        group = groups.setdefault(key, {"scenario": metadata, "methods": {}})
+        name = method(config)
+        entry = group["methods"].setdefault(name, {"result": None, "failure": None})
+        if result is not None:
+            if entry["result"] is not None:
+                raise ValueError(f"Duplicate measurement for {name} in {metadata}")
+            entry["result"] = result
+        if error is not None:
+            entry["failure"] = error
 
-    def register(record, result=None, error=None):
-        group = group_for(record)
-        metadata = scenario_metadata(record)
-        backend = record["backend"]
-        if backend == "rpp":
-            if result is None and error is None:
-                group["rpp_planned"] = True
-            elif error is not None:
-                group["rpp_failure"] = error
-            elif group["rpp"] is not None:
-                raise ValueError(f"Duplicate rpp result for {group['scenario']}")
-            else:
-                group["rpp"] = result
-            return
-        mode = metadata.get("ros_qos") or metadata.get("reliability") or "legacy"
-        metadata["ros_qos"] = mode
-        group["qos"][mode] = {key: metadata[key] for key in qos_keys}
-        if result is None and error is None:
-            group["ros2_planned"].add(mode)
-        elif error is not None:
-            group["ros2_failures"][mode] = error
-        elif mode in group["ros2"]:
-            raise ValueError(f"Duplicate ros2 {mode} result for {group['scenario']}")
-        else:
-            group["ros2"][mode] = result
-
-    plan_path = root / "plan.json"
-    if plan_path.exists():
-        for config in json.loads(plan_path.read_text(encoding="utf-8")):
+    if (root / "plan.json").exists():
+        for config in read_json(root / "plan.json"):
             register(config)
     for result in results:
-        register(result, result=result)
-    failures_path = root / "failures.json"
-    failures = (json.loads(failures_path.read_text(encoding="utf-8"))
-                if failures_path.exists() else [])
-    # New result sets store the complete failed configuration. Older result
-    # sets used display labels, which cannot be safely mapped after QoS modes
-    # were added, so retain their successful samples without guessing failures.
-    for failure in failures:
-        if failure.get("config"):
-            register(failure["config"], error=failure["error"])
-
-    comparisons = []
-    for group in groups.values():
-        # Keep the in-memory set while registering plan entries, but expose
-        # comparison.json as ordinary JSON data.
-        group["ros2_planned"] = sorted(group["ros2_planned"])
-        comparisons.append(group)
-    return sorted(comparisons, key=lambda group: (
-        group["scenario"]["payload_bytes"], group["scenario"]["requested_hz"],
-        group["scenario"]["case"], group["scenario"]["repeat"],
-        json.dumps(group["scenario"], sort_keys=True)))
+        register(result["configuration"], result=result)
+    if (root / "failures.json").exists():
+        for failure in read_json(root / "failures.json"):
+            if failure.get("config"):
+                register(failure["config"], error=failure["error"])
+    return sorted(groups.values(), key=lambda group: (
+        group["scenario"]["experiment"], group["scenario"]["payload_bytes"],
+        group["scenario"]["requested_hz"], group["scenario"]["case"], group["scenario"]["repeat"]))
 
 
-def metric(result, path):
-    for key in path.split("."):
-        if not isinstance(result, dict):
-            return None
-        result = result.get(key)
-    return result
-
-
-def result_for(group, column):
-    if column == "rpp":
-        return group["rpp"]
-    return group["ros2"].get(column.removeprefix("ros_"))
-
-
-def is_planned(group, column):
-    if column == "rpp":
-        return group["rpp_planned"] or group["rpp"] is not None
-    mode = column.removeprefix("ros_")
-    return mode in group["ros2_planned"] or mode in group["ros2"]
-
-
-def failure_for(group, column):
-    if column == "rpp":
-        return group["rpp_failure"]
-    return group["ros2_failures"].get(column.removeprefix("ros_"))
-
-
-def status(group, column):
-    result = result_for(group, column)
-    if failure_for(group, column) or (result is not None and not result["successful"]):
-        return "FAILED"
-    if result is None:
-        return "NO RESULT" if is_planned(group, column) else "NOT RUN"
-    return "OK" if not result["reply_timeouts"] else "TIMEOUTS"
-
-
-def number(value, *, scale=1, digits=2):
-    return "n/a" if value is None else f"{value * scale:,.{digits}f}"
-
-
-def comparison_cells(group, path, *, lower=False, scale=1, digits=2, compare=True):
-    values = [metric(result_for(group, column), path) for column in RESULT_COLUMNS]
-    cells = [number(value, scale=scale, digits=digits) for value in values]
-    comparable = (compare and all(value is not None for value in values)
-                  and all(status(group, column) in ("OK", "TIMEOUTS") for column in RESULT_COLUMNS))
-    if comparable:
-        best = min(values) if lower else max(values)
-        if values.count(best) == 1:
-            cells[values.index(best)] = f"**{cells[values.index(best)]}**"
-    return cells
-
-
-def scenario_title(metadata):
-    names = {"cpp": "C++", "python": "Python"}
-    return f"{names[metadata['sender']]} → {names[metadata['receiver']]}"
-
-
-def aggregate_scenario(groups):
-    """Use summed counters for averages and retain the largest observed latency."""
-    scenario = dict(groups[0]["scenario"])
+def aggregate_scenario(repetitions):
+    scenario = dict(repetitions[0]["scenario"])
     scenario.pop("repeat")
-    combined = {"scenario": scenario, "rpp": None, "rpp_planned": False,
-                "rpp_failure": None, "ros2": {}, "ros2_planned": set(),
-                "ros2_failures": {}, "qos": groups[0]["qos"], "runs": {}}
-    for column in RESULT_COLUMNS:
-        expected = sum(is_planned(group, column) for group in groups)
-        completed = [result_for(group, column) for group in groups
-                     if status(group, column) in ("OK", "TIMEOUTS")]
-        failed = sum(status(group, column) == "FAILED" for group in groups)
-        combined["runs"][column] = {"completed": len(completed), "expected": expected,
-                                     "failed": failed}
-        if expected:
-            if column == "rpp":
-                combined["rpp_planned"] = True
-            else:
-                combined["ros2_planned"].add(column.removeprefix("ros_"))
-        # Incomplete sets cannot win against a fully completed set.
-        if failed or (expected and len(completed) != expected):
-            if column == "rpp":
-                combined["rpp_failure"] = "Incomplete repetition set"
-            else:
-                combined["ros2_failures"][column.removeprefix("ros_")] = "Incomplete repetition set"
-        if not completed:
-            continue
-        successes = sum(result["successful"] for result in completed)
-        elapsed = sum(result["elapsed_s"] for result in completed)
-        scheduled = sum(result["attempts"] + result["missed_schedule_slots"] for result in completed)
-        cpu_complete = all(result["cpu"].get("cpu_s") is not None for result in completed)
-        cpu_s = sum(result["cpu"]["cpu_s"] for result in completed) if cpu_complete else None
-        cpu_window = sum(result["cpu"]["sample_window_s"] for result in completed)
-        mean = math.fsum(result["round_trip"]["mean_us"] * result["successful"]
-                         for result in completed) / successes
-        # Pool within-run and between-run variation. Averaging run SDs would
-        # discard changes in the mean between runs and weight unequal runs badly.
-        squared_deviations = math.fsum(
-            (result["successful"] - 1) * (result["round_trip"]["stddev_us"] or 0) ** 2
-            + result["successful"] * (result["round_trip"]["mean_us"] - mean) ** 2
-            for result in completed)
-        aggregated = {
-            "successful": successes,
-            "reply_timeouts": sum(result["reply_timeouts"] for result in completed),
-            "achieved_hz": successes / elapsed,
-            "schedule_completion_fraction": successes / scheduled if scheduled else 0,
-            "application_bandwidth_Bps": sum(result["application_bandwidth_Bps"] * result["elapsed_s"]
-                                               for result in completed) / elapsed,
-            "round_trip": {
-                "mean_us": mean,
-                "stddev_us": math.sqrt(squared_deviations / (successes - 1)) if successes > 1 else None,
-                "max_us": max(result["round_trip"]["max_us"] for result in completed)},
-            "cpu": {"percent_one_core": cpu_s * 100 / cpu_window if cpu_complete else None},
+    methods = {}
+    for name in sorted({name for group in repetitions for name in group["methods"]}):
+        entries = [group["methods"][name] for group in repetitions if name in group["methods"]]
+        measured = [entry["result"] for entry in entries if entry["result"] is not None]
+        methods[name] = {
+            "planned": len(entries), "measured": len(measured),
+            "failed_before_export": sum(entry["failure"] is not None and entry["result"] is None
+                                        for entry in entries),
+            "result": aggregate(measured),
         }
-        if column == "rpp":
-            combined["rpp"] = aggregated
-        else:
-            combined["ros2"][column.removeprefix("ros_")] = aggregated
-    return combined
+    return {"scenario": scenario, "methods": methods}
 
 
 def compact_sections(groups):
@@ -303,42 +105,101 @@ def compact_sections(groups):
     return sections
 
 
-def metric_rows(group, *, detailed=False):
-    definitions = [
-        ("Mean RTT ± SD · µs ↓", "round_trip.mean_us", True, 1, 2),
-        ("Worst RTT · µs ↓", "round_trip.max_us", True, 1, 2),
-        ("Achieved rate · Hz ↑", "achieved_hz", False, 1, 2),
-        ("Completed load · % ↑", "schedule_completion_fraction", False, 100, 2),
-        ("Payload bandwidth · MiB/s ↑", "application_bandwidth_Bps", False, 1 / 1048576, 2),
-        ("CPU usage · % ↓", "cpu.percent_one_core", True, 1, 2),
-    ]
-    if detailed:
-        definitions += [
-            ("Median RTT · µs ↓", "round_trip.p50_us", True, 1, 2),
-            ("p99 RTT · µs ↓", "round_trip.p99_us", True, 1, 2),
-            ("p99.9 RTT · µs ↓", "round_trip.p999_us", True, 1, 2),
-            ("Scheduled worst · µs ↓", "scheduled_round_trip.max_us", True, 1, 2),
-            ("CPU per reply · µs ↓", "cpu_us_per_successful_exchange", True, 1, 2),
-            ("Serialized size · B ↓", "serialized_message_bytes", True, 1, 0),
-            ("OS processes", "cpu.process_count", False, 1, 0),
-            ("Reply timeouts ↓", "reply_timeouts", True, 1, 0),
-            ("Missed slots ↓", "missed_schedule_slots", True, 1, 0),
-        ]
+def metric(result, path):
+    for key in path.split("."):
+        if not isinstance(result, dict):
+            return None
+        result = result.get(key)
+    return result
+
+
+def number(value, scale=1, digits=2):
+    return "—" if value is None else f"{value * scale:,.{digits}f}"
+
+
+def status(entry):
+    if not entry:
+        return "Unplanned"
+    result = entry["result"]
+    if result is None:
+        return "Failed" if entry["failure"] else "No export"
+    if not result["successful"]:
+        return "Zero deliveries"
+    if entry["failure"]:
+        return "Failed"
+    if result["preflight_success"] is False:
+        return "Missed probe"
+    if result["reply_timeouts"] or result["missing_by_cutoff"]:
+        return "Incomplete"
+    if result["reply_deadline_misses"]:
+        return "Over budget"
+    return "Measured"
+
+
+def metric_rows(group, columns, *, detailed=False):
+    streaming = group["scenario"]["experiment"] == "One-way streams"
+    latency = "one_way" if streaming else "round_trip"
+    label = "age" if streaming else "RTT"
+    entries = [group["methods"].get(name) for name in columns]
+    results = [entry["result"] if entry else None for entry in entries]
     rows = []
-    for label, path, lower, scale, digits in definitions:
-        comparable = path != "cpu.process_count"
-        if path == "cpu.percent_one_core":
-            rates = [metric(result_for(group, column), "achieved_hz") for column in RESULT_COLUMNS]
-            comparable = all(rate is not None and rate > 0 for rate in rates)
-            if comparable:
-                comparable = min(rates) / max(rates) >= 0.95
-        cells = comparison_cells(group, path, lower=lower, scale=scale,
-                                 digits=digits, compare=comparable)
-        if path == "round_trip.mean_us":
-            cells = [f"{value} ± {number(metric(result_for(group, column), 'round_trip.stddev_us'))}"
-                     if metric(result_for(group, column), path) is not None else value
-                     for column, value in zip(RESULT_COLUMNS, cells)]
-        rows.append([label] + cells)
+    if detailed:
+        rows.append(["Status", *(status(entry) for entry in entries)])
+        rows.append(["Transport", *(metric(item, "endpoint.transport") or "—" for item in results)])
+        rows.append(["RMW", *(metric(item, "endpoint.rmw") or "—" for item in results)])
+        rows.append(["Preflight", *(str(item["preflight_success"]) if item else "—" for item in results)])
+    else:
+        rows.append(["Measured / planned", *(f"{entry['measured']} / {entry['planned']}" for entry in entries)])
+        rows.append(["Failed before export", *(str(entry["failed_before_export"]) for entry in entries)])
+
+    def add(title, field, scale=1, digits=2):
+        rows.append([title, *(number(metric(item, field), scale, digits) for item in results)])
+
+    if not detailed:
+        add("Zero-delivery runs", "zero_delivery_runs", digits=0)
+        add("Missed probes", "failed_probes", digits=0)
+    add("Offered · Hz", "offered_hz")
+    add("Delivered · Hz", "achieved_hz")
+    add("Delivered / attempted · %", "delivery_fraction", 100)
+    add("Completed load · %", "schedule_completion_fraction", 100)
+    add("Within one period · %", "within_period_fraction", 100)
+    add("Skipped releases", "missed_schedule_slots", digits=0)
+    if streaming:
+        add("Missing by cutoff", "missing_by_cutoff", digits=0)
+        add("Duplicates", "duplicates", digits=0)
+        add("Out of order", "out_of_order", digits=0)
+        add("Late arrivals", "late_deliveries", digits=0)
+    else:
+        add("Timeouts", "reply_timeouts", digits=0)
+        add("Reply budget misses", "reply_deadline_misses", digits=0)
+    add(f"Mean {label} · µs", latency + ".mean_us")
+    if detailed:
+        for field in ("stddev", "p50", "p95", "p99", "p999"):
+            add(f"{field.replace('p999', 'p99.9')} {label} · µs", f"{latency}.{field}_us")
+        add("Scheduled p99 · µs", f"scheduled_{latency}.p99_us")
+        add("Scheduled max · µs", f"scheduled_{latency}.max_us")
+        add("Standalone size · B", "serialized_message_bytes", digits=0)
+        add("OS processes", "cpu.process_count", digits=0)
+        add("Attempts", "attempts", digits=0)
+        add("Delivered", "successful", digits=0)
+        add("Elapsed · s", "elapsed_s", digits=4)
+    else:
+        ranges = []
+        for result in results:
+            low = metric(result, latency + ".min_run_mean_us")
+            high = metric(result, latency + ".max_run_mean_us")
+            ranges.append(f"{number(low)} – {number(high)}" if low is not None else "—")
+        rows.append(["Run means · µs", *ranges])
+        add("Median run p50 · µs", latency + ".median_run_p50_us")
+        add("Median run p99 · µs", latency + ".median_run_p99_us")
+        add("Runs below 10 CPU ticks", "low_cpu_resolution_runs", digits=0)
+    add(f"Max {label} · µs", latency + ".max_us")
+    add("Logical payload · MiB/s", "application_bandwidth_Bps", 1 / 1048576)
+    add("CPU · % of one core", "cpu.percent_one_core")
+    add("CPU · µs/delivery", "cpu_us_per_successful_exchange")
+    if group["scenario"]["placement"] != "native":
+        add("Sender CPU · µs/delivery", "sender_cpu_us_per_success")
+        add("Receiver CPU · µs/delivery", "receiver_cpu_us_per_success")
     return rows
 
 
@@ -346,53 +207,39 @@ def workload_label(meta):
     size = (f"{meta['payload_bytes'] / 1048576:g} MiB"
             if meta["payload_bytes"] >= 1048576 and meta["payload_bytes"] % 1048576 == 0
             else f"{meta['payload_bytes']:,} B")
-    rate = f"{meta['requested_hz']:g} Hz"
-    return f"{size} · {rate} requested"
-
-
-def run_count(group, column):
-    counts = group["runs"][column]
-    if not counts["expected"]:
-        return "Not run"
-    label = f"{counts['completed']}/{counts['expected']} completed"
-    if counts["failed"]:
-        label += f" · {counts['failed']} failed"
-    return label
+    version = "Historical workers" if meta["version"] == 1 else meta["buffer_policy"] + " buffers"
+    return f"{meta['experiment']} · {size} · {meta['requested_hz']:g} Hz · {version}"
 
 
 REPORT_NOTES = [
-    "Requested Hz is the commanded request/echo exchange rate, not the achieved rate. "
-    "Each completed exchange contains a request and full reply: each direction has that message rate; "
-    "the combined message rate is twice the exchange rate. Payload B excludes the sequence field.",
-    "Each table has one RPP column and both ROS QoS columns. Rows pair exactly the same languages, "
-    "placement, payload, requested rate, duration, warmup, reply timeout, and repetition. "
-    "Different configurations never share a comparison row.",
-    "Bold marks the numerically better observed metric (arrows show direction); ties and missing/failed "
-    "comparisons are not highlighted. This is not a statistical significance claim. CPU percentage is "
-    "highlighted only when achieved rates differ by at most 5%. CPU µs/reply uses total endpoint CPU "
-    "divided by successful replies; inspect completion and failures alongside latency.",
-    "RTT uses the sender clock and includes source dispatch/publication, reply handling, and boundary "
-    "validation. Worst means maximum observed successful RTT, not guaranteed worst-case time. "
-    "Timeouts and skipped schedule slots are shown separately; the load generator is closed loop.",
-    "One process means two RPP plugins coordinated by a script, or two ROS nodes in one executor. "
-    "Separate processes means two real OS processes on the same host: an RPP worker and child component "
-    "server, or separate ROS sender/responder workers. A subprocess is itself a separate process.",
-    "This is an end-to-end architecture comparison: native RPP dispatches directly; native C++ ROS "
-    "uses rclcpp intra-process delivery, and native Python ROS uses rclpy/RMW. Across processes RPP "
-    "uses Cap'n Proto RPC over loopback TCP; ROS uses its selected RMW, possibly shared memory. "
-    "These results do not isolate Cap'n Proto serialization versus CDR or enforce identical transports.",
-    "Payload MiB/s sums successful request and reply payloads. Serialized B measures one standalone "
-    "message and excludes RPC/DDS/network overhead; it is not wire traffic. CPU 100% is one core "
-    "across both endpoint process trees, excluding the runner and external middleware daemons.",
+    "Read delivery and deadline results alongside latency. All measured windows count, including "
+    "zero deliveries. Runs missing a usable export are listed separately. A failed probe indicates "
+    "that no full-payload response or stream receipt was confirmed during preflight.",
+    "Offered Hz counts actual attempts over the source window. Delivered Hz includes overruns and "
+    "stream drain. Completed load counts deliveries per intended release. Within one period counts "
+    "only deliveries by scheduled release plus one period, including skipped slots in the denominator.",
+    "Reliable calls wait for completion. Reply budget misses include replies exceeding the elapsed-time "
+    "budget and historical timeouts. A stalled worker can fail the run watchdog before exporting a trace.",
+    "RTT includes validation. Stream age ends at first receiver callback entry. The receiver counts "
+    "each published sequence once by the cutoff. Missing sequences may be lost or delayed past the cutoff.",
+    "Means weight successful observations. Ranges span the smallest to largest run means. "
+    "Run p50 and p99 summaries are medians across runs with deliveries. These are descriptive statistics.",
+    "Logical payload counts both legs of a successful round trip and one leg for a delivered frame. "
+    "Native RPP passes objects directly. ROS topic echoes use executor callbacks. Separate processes "
+    "use loopback Cap’n Proto RPC or the selected ROS middleware. These architectures do different work.",
+    "CPU includes both endpoint process trees and stream drain. Separate CPU times can overlap. "
+    "Missing role information or incomplete process snapshots leave CPU fields blank.",
 ]
 
 
 def write_comparison_report(root, groups):
     sections = compact_sections(groups)
-    lines = ["# RPP and ROS communication comparison", "",
-             "Grouped by commanded workload, then scenario. Bold marks the better observed result.", "",
-             "Summary averages use all completed runs; worst RTT is the largest observation across runs. "
-             "Incomplete repetition sets receive no winner highlighting. Open report.html for the compact card layout.", ""]
+    introductory = ["Read delivery, scheduling and CPU together with observed latency. "
+                    "Expand each comparison for individual measurements and failures."]
+    if any(group["scenario"]["version"] == 1 for group in groups):
+        introductory.append("Historical data retain the original sender allocation and timeout policies. "
+                            "The C++ ROS sender copied the packet. Corrected accounting cannot remove that cost.")
+    lines = ["# RPP and ROS communication comparison", ""]
     page = ["<!doctype html><html lang='en'><meta charset='utf-8'>",
             "<meta name='viewport' content='width=device-width, initial-scale=1'>",
             "<title>RPP and ROS communication comparison</title>",
@@ -400,11 +247,11 @@ def write_comparison_report(root, groups):
             "main{max-width:1100px;margin:auto;padding:28px 20px}h1{font-size:26px;margin:0 0 8px}"
             "h2{font-size:22px;margin:0 0 6px}h3{font-size:17px;margin:0}p{line-height:1.55}"
             ".intro,.meta,.placement{color:#536078}.workload{margin-top:32px}.grid{display:grid;"
-            "grid-template-columns:repeat(auto-fit,minmax(min(100%,430px),1fr));gap:16px;margin-top:16px}"
-            ".card{background:white;border:1px solid #dce3ed;border-radius:12px;padding:18px;min-width:0}"
-            ".placement{margin:3px 0 14px;font-size:13px}table{width:100%;border-collapse:collapse;table-layout:fixed}"
+            "grid-template-columns:repeat(auto-fit,minmax(min(100%,650px),1fr));gap:16px;margin-top:16px}"
+            ".card{background:white;border:1px solid #dce3ed;border-radius:12px;padding:18px;min-width:0;overflow:auto}"
+            ".placement{margin:3px 0 14px;font-size:13px}table{width:100%;border-collapse:collapse;table-layout:auto}"
             "th,td{padding:8px 6px;text-align:right;border-bottom:1px solid #edf0f5;"
-            "font-variant-numeric:tabular-nums;overflow-wrap:anywhere}th:first-child,td:first-child{text-align:left;width:46%}"
+            "font-variant-numeric:tabular-nums;overflow-wrap:anywhere}th:first-child,td:first-child{text-align:left;width:28%}"
             "th{font-size:12px;color:#536078}.rpp{color:#2458a4}.ros{color:#17684d}"
             "strong{font-weight:750;color:#146643}.runs{font-size:12px;color:#536078}"
             "details{margin-top:12px}summary{cursor:pointer;color:#37527c;padding:6px 0}"
@@ -414,136 +261,129 @@ def write_comparison_report(root, groups):
             "nav{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0}nav a{color:#2458a4;background:#e8effa;"
             "padding:8px 12px;border-radius:8px;text-decoration:none}.run-cell{font-size:12px}"
             "</style><main><h1>RPP and ROS communication</h1>",
-            "<p class='intro'>One workload at a time. RPP, ROS reliable, and ROS sensor are side by side. "
-            "Bold marks the better observed result; expand a card for individual runs and metadata.</p>",
-            "<nav>"]
+            ]
+    for paragraph in introductory:
+        lines.extend([paragraph, ""])
+        page.append(f"<p class='intro'>{html.escape(paragraph)}</p>")
+    page.append("<nav>")
     for index, section in enumerate(sections):
         page.append(f"<a href='#workload-{index}'>{html.escape(workload_label(section['metadata']))}</a>")
     page.append("</nav>")
 
-    def escaped_cell(value):
-        return "".join("<strong>" + html.escape(part) + "</strong>" if index % 2 else html.escape(part)
-                       for index, part in enumerate(value.split("**")))
-
-    def html_table(rows):
-        parts = ["<table><thead><tr><th>Metric</th><th class='rpp'>RPP</th>"
-                 "<th class='ros'>ROS reliable</th><th class='ros'>ROS sensor</th>"
-                 "</tr></thead><tbody>"]
+    def table(columns, rows):
+        header = ["Metric", *columns]
+        page.append("<table><thead><tr>" + "".join(f"<th>{html.escape(cell)}</th>" for cell in header)
+                    + "</tr></thead><tbody>")
+        lines.extend(["| " + " | ".join(header) + " |", "| --- |" + " ---: |" * len(columns)])
         for row in rows:
-            parts.append("<tr>" + "".join(f"<td>{escaped_cell(value)}</td>" for value in row) + "</tr>")
-        parts.append("</tbody></table>")
-        return "\n".join(parts)
+            page.append("<tr>" + "".join(f"<td>{html.escape(cell)}</td>" for cell in row) + "</tr>")
+            lines.append("| " + " | ".join(cell.replace("|", "\\|") for cell in row) + " |")
+        page.append("</tbody></table>")
+        lines.append("")
 
-    def markdown_table(rows):
-        return ["| Metric | RPP | ROS reliable | ROS sensor |", "| --- | ---: | ---: | ---: |", *[
-            "| " + " | ".join(value.replace("|", "\\|").replace("\n", " ") for value in row) + " |"
-            for row in rows], ""]
-
+    names = {"cpp": "C++", "python": "Python"}
     for index, section in enumerate(sections):
         meta = section["metadata"]
         title = workload_label(meta)
-        timing = f"{number(meta['duration_s'])} s measurement · {number(meta['warmup_s'])} s warmup per run"
+        timing = (f"{meta['profile']} · {meta['duration_s']:g} s measurement · "
+                  f"{meta['warmup_s']:g} s warmup")
+        if meta["drain_s"] is not None and meta["experiment"] == "One-way streams":
+            timing += f" · {meta['drain_s']:g} s drain"
+        elif meta["reply_timeout_s"] is not None:
+            timing += f" · {meta['reply_timeout_s']:g} s reply budget"
         lines.extend([f"## {title}", "", timing, ""])
         page.extend([f"<section class='workload' id='workload-{index}'><h2>{html.escape(title)}</h2>",
                      f"<p class='meta'>{html.escape(timing)}</p><div class='grid'>"])
         for repetitions in section["scenarios"]:
             group = aggregate_scenario(repetitions)
             scenario = group["scenario"]
-            title = scenario_title(scenario)
-            placement = "One process" if scenario["placement"] == "native" else "Two separate processes · same host"
-            rows = [["Runs completed", *(run_count(group, column) for column in RESULT_COLUMNS)]] + metric_rows(group)
-            lines.extend([f"### {title} — {placement}", "", *markdown_table(rows),
-                          "<details>", "<summary>Individual runs and metadata</summary>", ""])
+            title = f"{names[scenario['sender']]} → {names[scenario['receiver']]}"
+            placement = "One process" if scenario["placement"] == "native" else "Two processes · same host"
+            columns = list(group["methods"])
+            lines.extend([f"### {title} — {placement}", ""])
             page.extend([f"<article class='card'><h3>{html.escape(title)}</h3>",
-                         f"<p class='placement'>{html.escape(placement)}</p>", html_table(rows),
-                         "<details><summary>Individual runs and metadata</summary>"])
-            reliable = group["qos"].get("reliable", {})
-            sensor = group["qos"].get("sensor", {})
-            metadata = (f"Profile: {meta['profile']}; payload: {meta['payload_bytes']:,} B; "
-                        f"requested rate: {meta['requested_hz']:g} exchanges/s; "
-                        f"ROS reliable ({reliable.get('reliability', 'n/a')}, volatile, "
-                        f"depth {reliable.get('qos_depth', 'n/a')}); ROS sensor "
-                        f"({sensor.get('reliability', 'n/a')}, volatile, "
-                        f"depth {sensor.get('qos_depth', 'n/a')}); "
-                        f"ROS reply timeout: {number(meta['reply_timeout_s'])} s.")
-            lines.extend([metadata, ""])
-            page.append(f"<p class='metadata'>{html.escape(metadata)}</p>")
+                         f"<p class='placement'>{html.escape(placement)}</p>"])
+            table(columns, metric_rows(group, columns))
+            details = "<details><summary>Individual runs and metadata</summary>"
+            lines.extend([details, ""])
+            page.append(details)
             for repeat in repetitions:
-                repeat_title = f"Run {repeat['scenario']['repeat']}"
-                detailed = [["Status", *(status(repeat, column) for column in RESULT_COLUMNS)]] + metric_rows(repeat, detailed=True)
-                lines.extend([f"#### {repeat_title}", "", *markdown_table(detailed)])
-                page.extend([f"<div class='repeat'><h4>{html.escape(repeat_title)}</h4>", html_table(detailed)])
-                for column in RESULT_COLUMNS:
-                    error = failure_for(repeat, column)
-                    if not error:
-                        continue
-                    message = f"{column.replace('_', ' ').upper()}: {error}"
-                    lines.extend([message, ""])
-                    page.append(f"<p class='error'>{html.escape(message)}</p>")
-                page.append("</div>")
+                run = f"Run {repeat['scenario']['repeat']}"
+                lines.extend([f"#### {run}", ""])
+                page.append(f"<h4>{run}</h4>")
+                table(columns, metric_rows(repeat, columns, detailed=True))
+                for name, entry in repeat["methods"].items():
+                    if entry["failure"]:
+                        message = f"{name} — {entry['failure']}"
+                        lines.extend([html.escape(message), ""])
+                        page.append(f"<p class='error'>{html.escape(message)}</p>")
             lines.extend(["</details>", ""])
             page.append("</details></article>")
         page.append("</div></section>")
-    notes = [
-        "Mean RTT ± SD shows the mean and sample standard deviation in microseconds (n−1 denominator), "
-        "not a confidence interval or standard error. The summary pools individual observations across "
-        "completed runs, including between-run variation; it does not average run SDs. SD is unavailable "
-        "with fewer than two observations. Highlighting on this row compares means only.",
-        "Summary mean RTT is weighted by the number of successful exchanges. Achieved rate and payload "
-        "bandwidth use total successful work divided by total measured time. CPU percentage uses total "
-        "CPU divided by total CPU sampling time. Worst RTT is the maximum across completed runs; it is never averaged.",
-        "Failed or missing runs are counted in each card. Statistics use completed runs only; a scenario "
-        "with an incomplete repetition set receives no winner highlighting. Expand individual runs for failures, "
-        "tail percentiles, serialized sizes, observed process counts, and missed schedule slots.",
-        *REPORT_NOTES[:1], *REPORT_NOTES[2:],
-    ]
-    lines.extend(["## Measurement and comparison limits", ""])
-    page.append("<details class='notes'><summary>Measurement definitions and comparison limits</summary>")
-    for note in notes:
+    lines.extend(["## Measurement definitions and limits", ""])
+    page.append("<section class='notes'><h2>Measurement definitions and limits</h2>")
+    for note in REPORT_NOTES:
         lines.extend([note, ""])
         page.append(f"<p>{html.escape(note)}</p>")
-    page.append("</details></main></html>")
+    page.append("</section></main></html>")
     (root / "report.md").write_text("\n".join(lines), encoding="utf-8")
     (root / "report.html").write_text("\n".join(page), encoding="utf-8")
 
 
-def write_report(root, results):
-    write_json(root / "summary.json", results)
-    fields = ["backend", "case", "profile", "repeat", "payload_bytes", "serialized_message_bytes",
-              "requested_rate_hz",
-              "offered_hz", "achieved_hz", "reply_timeouts", "missed_schedule_slots",
-              "mean_us", "stddev_us", "p50_us", "p99_us", "p999_us", "max_us", "scheduled_max_us",
-              "application_bandwidth_Bps", "serialized_equivalent_bandwidth_Bps", "cpu_pct_one_core",
-              "duration_s", "warmup_s", "ros_qos", "reliability", "qos_depth",
-              "cpu_us_per_successful_exchange"]
-    with (root / "summary.csv").open("w", newline="", encoding="utf-8") as stream:
+def write_report(root, results, output=None):
+    output = output or root
+    write_json(output / "summary.json", results)
+    fields = [
+        "version", "backend", "protocol", "case", "profile", "repeat", "buffer_policy", "reply_access",
+        "payload_bytes", "serialized_message_bytes", "requested_rate_hz", "offered_hz", "achieved_hz",
+        "preflight_success", "scheduled_slots", "attempts", "successful", "missed_schedule_slots",
+        "delivery_fraction", "schedule_completion_fraction", "within_period", "within_period_fraction",
+        "reply_timeouts", "reply_deadline_misses", "missing_by_cutoff", "duplicates", "out_of_order",
+        "late_deliveries", "latency_kind", "mean_us", "stddev_us", "p50_us", "p95_us", "p99_us",
+        "p999_us", "max_us", "scheduled_p99_us", "scheduled_max_us", "application_bandwidth_Bps",
+        "serialized_equivalent_bandwidth_Bps", "cpu_pct_one_core", "cpu_low_resolution",
+        "duration_s", "warmup_s", "reply_timeout_s", "drain_s", "source_elapsed_s", "elapsed_s",
+        "ros_qos", "reliability", "qos_depth", "rmw", "cpu_us_per_successful_exchange",
+        "sender_cpu_us_per_success", "receiver_cpu_us_per_success",
+    ]
+    with (output / "summary.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         for result in results:
-            row = {key: result.get(key) for key in fields}
-            row.update({key: result["round_trip"][key]
-                        for key in ("mean_us", "stddev_us", "p50_us", "p99_us", "p999_us", "max_us")})
-            row["scheduled_max_us"] = result["scheduled_round_trip"]["max_us"]
-            row["cpu_pct_one_core"] = result["cpu"]["percent_one_core"]
-            row.update({key: result.get("configuration", {}).get(key)
-                        for key in ("duration_s", "warmup_s", "ros_qos", "reliability", "qos_depth")})
+            latency = "one_way" if result["protocol"] == "stream" else "round_trip"
+            row = {key: result.get(key, result["configuration"].get(key)) for key in fields}
+            row.update({key: value for key, value in result[latency].items() if key in fields})
+            row.update(latency_kind=latency, scheduled_max_us=result["scheduled_" + latency]["max_us"],
+                       scheduled_p99_us=result["scheduled_" + latency]["p99_us"],
+                       rmw=result["endpoint"].get("rmw"), cpu_pct_one_core=result["cpu"]["percent_one_core"],
+                       cpu_low_resolution=result["cpu"]["low_resolution"])
             writer.writerow(row)
     groups = pair_results(root, results)
-    write_json(root / "comparison.json", groups)
-    write_comparison_report(root, groups)
+    write_json(output / "comparison.json", groups)
+    write_json(output / "aggregates.json", [
+        aggregate_scenario(repetitions) for section in compact_sections(groups)
+        for repetitions in section["scenarios"]])
+    write_comparison_report(output, groups)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
+    parser.add_argument("--output", type=Path, help="Write only reports to a new directory, leaving inputs intact")
     args = parser.parse_args()
     if not args.results.is_dir():
         parser.error(f"Results directory does not exist: {args.results}")
     samples = sorted(args.results.glob("*/samples.csv"))
-    if not samples:
-        parser.error(f"No exported samples found in {args.results}")
+    if not samples and not (args.results / "plan.json").exists():
+        parser.error(f"No exported samples or plan in {args.results}")
     results = [summarize(path.parent) for path in samples]
-    write_report(args.results, results)
+    if args.output:
+        args.output = results_directory(args.output)
+        print(f"Reports directory {args.output}")
+    else:
+        for path, result in zip(samples, results):
+            write_json(path.parent / "summary.json", result)
+    write_report(args.results, results, args.output)
 
 
 if __name__ == "__main__":

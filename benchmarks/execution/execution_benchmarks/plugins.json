@@ -1,0 +1,9 @@
+{
+  "Library": "execution_benchmarks",
+  "PluginTypes": [{"Type": "file", "Path": "plugin_types/stage.capnp"}],
+  "Plugins": [
+    {"Type": "file", "Path": "plugins/scalar_cpp.hpp", "Name": "ScalarCpp"},
+    {"Type": "file", "Path": "plugins/group_cpp.hpp", "Name": "GroupCpp"},
+    {"Type": "file", "Path": "plugins/scalar_python.py", "Name": "ScalarPython"}
+  ]
+}

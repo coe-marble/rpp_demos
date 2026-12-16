@@ -49,65 +49,100 @@ struct Window
   std::vector<Sample> samples;
   json timing;
 };
+inline int64_t slot_count(double duration, double rate)
+{
+  const auto product = duration * rate;
+  const auto nearest = std::round(product);
+  const auto ulp = std::nextafter(product, INFINITY) - product;
+  if (nearest > 0 && std::abs(product - nearest) <= ulp) {
+    return static_cast<int64_t>(nearest);
+  }
+  return static_cast<int64_t>(std::ceil(product));
+}
+
 template<class Exchange>
-Window window(const json & config, Exchange && exchange, double duration,
+Window window(
+  const json & config, Exchange && exchange, double duration,
   bool record, uint64_t sequence_start)
 {
-  const auto period = std::max<int64_t>(1, std::llround(1e9 / config.at("rate_hz").get<double>()));
-  const auto begin = now_ns();
-  const auto finish = begin + static_cast<int64_t>(duration * 1e9);
-  auto due = begin;
-  uint64_t sequence = sequence_start;
+  const auto rate = config.at("rate_hz").get<double>();
+  const auto slots = slot_count(duration, rate);
   Window result;
-  if (record) {result.samples.reserve(static_cast<size_t>(duration * config.at("rate_hz").get<double>()) + 1);}
-  while (due < finish) {
+  if (record) {result.samples.reserve(static_cast<size_t>(slots));}
+  auto sequence = sequence_start;
+  int64_t index = 0;
+  const auto begin = now_ns();
+  const int64_t finish = begin + std::llround(duration * 1e9);
+  // Derive every release from the origin. A rounded 30 Hz period accumulated
+  // over ten seconds would introduce a spurious 301st slot.
+  const auto release = [&](int64_t slot) {
+      return begin + static_cast<int64_t>(std::ceil(slot * 1e9 / rate));
+    };
+  while (index < slots) {
+    const auto due = release(index);
     auto now = now_ns();
     if (now < due) {
       std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(due)));
       now = now_ns();
     }
     if (now >= finish) {break;}
-    const auto missed = (now - due) / period;
-    due += missed * period;
+    const auto latest = std::min(slots - 1, static_cast<int64_t>((now - begin) * rate / 1e9));
+    const auto missed = std::max<int64_t>(0, latest - index);
+    index += missed;
+    const auto scheduled = release(index);
     const auto start = now_ns();
     const auto ok = exchange(sequence);
     const auto end = now_ns();
-    if (record) {result.samples.push_back({sequence, due, start, end, ok, missed});}
+    if (record) {result.samples.push_back({sequence, scheduled, start, end, ok, missed});}
     ++sequence;
-    due += period;
+    ++index;
   }
-  const auto end = now_ns();
-  const auto trailing = due < finish ? (finish - due + period - 1) / period : 0;
+  const auto end = std::max(finish, now_ns());
+  if (end == finish) {
+    std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(finish)));
+  }
   result.timing = {{"begin_ns", begin}, {"end_ns", end}, {"elapsed_s", (end - begin) / 1e9},
-    {"trailing_missed", trailing}, {"attempts", sequence - sequence_start}};
+    {"scheduled_slots", slots}, {"trailing_missed", slots - index},
+    {"attempts", sequence - sequence_start}};
   return result;
 }
+
+inline constexpr uint64_t warmup_sequence = uint64_t{1} << 63;
+
 template<class Exchange, class Validate>
-void measure(const json & config, Exchange && exchange, size_t serialized_bytes, Validate && validate,
+void measure(
+  const json & config, Exchange && exchange, size_t serialized_bytes, Validate && validate,
   const json & metadata = json::object())
 {
-  constexpr size_t preflight_attempts = 3;
+  const bool streaming = config.at("protocol") == "stream";
   bool preflight_success = false;
-  for (size_t attempt = 0; attempt < preflight_attempts; ++attempt) {
+  for (size_t attempt = 0; attempt < 3; ++attempt) {
     if (validate()) {
       preflight_success = true;
       break;
     }
   }
-  // Best-effort sensor traffic may lose every packet. Keep that outcome in
-  // the measured samples rather than treating it as a process-start failure.
-  if (!preflight_success && config.value("ros_qos", "") != "sensor") {
+  if (!preflight_success && !streaming) {
     throw std::runtime_error("Preflight payload validation failed");
   }
-  const auto warmup = window(config, exchange, config.at("warmup_s"), false, 1);
+  window(config, exchange, config.at("warmup_s"), false, warmup_sequence);
   const std::filesystem::path directory = config.at("directory").get<std::string>();
   auto ready = metadata;
+  ready["version"] = 2;
+  ready["protocol"] = config.at("protocol");
+  ready["buffer_policy"] = config.at("buffer_policy");
   ready["serialized_message_bytes"] = serialized_bytes;
   ready["preflight_success"] = preflight_success;
+  ready["compiler"] = __VERSION__;
   write_json(directory / "ready.json", ready);
   wait_file(directory / "go");
-  auto result = window(config, exchange, config.at("duration_s"), true,
-    warmup.timing.at("attempts").template get<uint64_t>() + 1);
+  auto result = window(config, exchange, config.at("duration_s"), true, 1);
+  if (streaming) {
+    const int64_t cutoff = result.timing.at("end_ns").template get<int64_t>() +
+      std::llround(config.at("drain_s").get<double>() * 1e9);
+    result.timing["cutoff_ns"] = cutoff;
+    std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(cutoff)));
+  }
   write_json(directory / "done.json", result.timing);
   wait_file(directory / "release");
   std::ofstream out(directory / "samples.csv");
@@ -124,9 +159,9 @@ inline json config_from_args(int argc, char ** argv, bool & echo)
   echo = false;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
-    if (argument == "--config" && i + 1 < argc) {path = argv[++i];}
-    else if (argument == "--echo") {echo = true;}
-    else {throw std::invalid_argument("Unknown or incomplete argument: " + argument);}
+    if (argument == "--config" && i + 1 < argc) {path = argv[++i];} else if (argument == "--echo") {
+      echo = true;
+    } else {throw std::invalid_argument("Unknown or incomplete argument: " + argument);}
   }
   if (path.empty()) {throw std::invalid_argument("--config is required");}
   std::ifstream input(path);

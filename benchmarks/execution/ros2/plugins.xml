@@ -1,0 +1,5 @@
+<library path="rpp_bench_operation">
+  <class type="execution_benchmarks::LoadedOperation" base_class_type="execution_benchmarks::Operation">
+    <description>Scalar transform used by the execution benchmark.</description>
+  </class>
+</library>

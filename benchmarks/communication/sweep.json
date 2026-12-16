@@ -1,0 +1,11 @@
+{
+  "bytes_64": {"payload_bytes": 64, "rate_hz": 30},
+  "kib_4": {"payload_bytes": 4096, "rate_hz": 30},
+  "kib_64": {"payload_bytes": 65536, "rate_hz": 30},
+  "kib_256": {"payload_bytes": 262144, "rate_hz": 30},
+  "mib_1": {"payload_bytes": 1048576, "rate_hz": 30},
+  "mib_2": {"payload_bytes": 2097152, "rate_hz": 30},
+  "mib_4": {"payload_bytes": 4194304, "rate_hz": 30},
+  "mib_8": {"payload_bytes": 8388608, "rate_hz": 30},
+  "mib_10": {"payload_bytes": 10485760, "rate_hz": 30}
+}

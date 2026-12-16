@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import shutil
 
+from provenance import repositories, state_artifacts
+
 
 ROOT = Path(__file__).resolve().parent
 LIBRARY = "communication_benchmarks"
@@ -76,6 +78,10 @@ def main():
                        for language in ("cpp", "python")},
     }
     (state / "state.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    # Keep the registration inputs even if the checkout changes before a run.
+    preparation = {"settings": settings, "repositories": repositories(),
+                   "artifacts": state_artifacts(state)}
+    (state / "preparation.json").write_text(json.dumps(preparation, indent=2), encoding="utf-8")
     print(f"Prepared state: {state}")
     print(f"Generated C++ include directory: {home / 'interfaces/cpp'}")
 

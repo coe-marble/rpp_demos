@@ -30,7 +30,7 @@ int server(int argc, char ** argv)
   request.logger = std::make_shared<rpp::RppLogger>(
     rpp::LoggerOptions{rpp::LogLevel::ERROR, "benchmark_server"});
   request.slots.push_back({arguments.at("--conn"), arguments.at("--slot"),
-    {{arguments.at("--path"), arguments.at("--plugin")}}});
+      {{arguments.at("--path"), arguments.at("--plugin")}}});
   auto host = builder.build_component_server(request);
   host->run();
   host->close().require_success("close responder host");
@@ -51,7 +51,8 @@ int main(int argc, char ** argv)
     rpp::ComponentRuntimeBuilder builder(data_manager);
     const auto placement = config.at("placement").get<std::string>();
     auto script = builder.build_script({rpp::ScriptDescriptionPath{
-      state.at("scripts").at("cpp_" + placement).get<std::string>()}, std::nullopt, std::nullopt});
+            state.at("scripts").at("cpp_" + placement).get<std::string>()}, std::nullopt,
+          std::nullopt});
     script.configure().require_success("configure benchmark script");
     const auto & context = script.get_context();
     context.activate_subcomponents().require_success("activate script endpoints");
@@ -70,7 +71,7 @@ int main(int argc, char ** argv)
       auto logger = std::make_shared<rpp::RppLogger>(
         rpp::LoggerOptions{rpp::LogLevel::ERROR, "benchmark_client"});
       auto prepared = rpp::ExternalComponentProcess::create(language, rpp::RPP_HOME,
-        {{record.at("path"), info, "benchmark", "communication_benchmarks::Endpoint"}}, registry,
+          {{record.at("path"), info, "benchmark", "communication_benchmarks::Endpoint"}}, registry,
         "127.0.0.1", logger);
       process = std::move(prepared.process);
       responder = std::dynamic_pointer_cast<Endpoint>(prepared.instances.at(0));
@@ -81,31 +82,42 @@ int main(int argc, char ** argv)
       process->activate_component("benchmark", *adapter, {}).require_success("activate responder");
     }
 
-    Endpoint::Packet packet;
-    packet.sequence() = 0;
     const auto bytes = config.at("payload_bytes").get<size_t>();
-    auto payload = packet.payload();
-    payload.resize(bytes);
-    for (size_t i = 0; i < bytes; ++i) {payload[i] = 0x5a;}
+    const bool fresh = config.at("buffer_policy") == "fresh";
+    const auto populate = [bytes](Endpoint::Packet & packet) {
+        auto payload = packet.payload();
+        payload.resize(bytes);
+        if (bytes) {std::fill_n(&payload[0], bytes, 0x5a);}
+      };
+    Endpoint::Packet prepared;
+    prepared.sequence() = 0;
+    populate(prepared);
     // A standalone serialized Packet size, excluding RPC/control/TCP envelopes.
     capnp::MallocMessageBuilder serialization;
-    serialization.setRoot(static_cast<schema::communication_benchmarks::Packet::Reader>(packet.as_const()));
+    serialization.setRoot(
+      static_cast<schema::communication_benchmarks::Packet::Reader>(prepared.as_const()));
     const auto serialized_bytes = capnp::messageToFlatArray(serialization).asBytes().size();
-    const auto exchange = [&](uint64_t sequence, bool full = false) {
+    const auto call = [&](Endpoint::Packet & packet, uint64_t sequence) {
         packet.sequence() = sequence;
         auto response = responder->exchange(source->exchange(packet.as_const()));
         const auto received_payload = response.payload();
         bool valid = response.sequence() == sequence && received_payload.size() == bytes;
-        if (valid && full) {
-          valid = std::all_of(received_payload.begin(), received_payload.end(), [](uint8_t v) {return v == 0x5a;});
+        if (valid && sequence == 0) {
+          valid = std::all_of(
+            received_payload.begin(), received_payload.end(), [](uint8_t v) {return v == 0x5a;});
         } else if (valid && bytes) {
           valid = received_payload[0] == 0x5a && received_payload[bytes - 1] == 0x5a;
         }
         if (!valid) {throw std::runtime_error("RPP response sequence/payload mismatch");}
         return true;
       };
-    bench::measure(config, [&](uint64_t sequence) {return exchange(sequence);}, serialized_bytes,
-      [&] {return exchange(0, true);},
+    const auto exchange = [&](uint64_t sequence) {
+        if (!fresh) {return call(prepared, sequence);}
+        Endpoint::Packet packet;
+        populate(packet);
+        return call(packet, sequence);
+      };
+    bench::measure(config, exchange, serialized_bytes, [&] {return exchange(0);},
       {{"transport", placement == "native" ? "direct_plugin_calls" : "capnp_rpc_tcp_loopback"}});
     // Script runtime and external host own cleanup on exception paths too.
     if (process) {process->close().require_success("close responder process");}

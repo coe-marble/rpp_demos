@@ -1,0 +1,14 @@
+{
+  "Library": "replacement_benchmarks",
+  "PluginTypes": [
+    {"Type": "file", "Path": "plugin_types/regulator.capnp"},
+    {"Type": "file", "Path": "plugin_types/unrelated.capnp"}
+  ],
+  "Plugins": [
+    {"Type": "file", "Path": "plugins/pi_cpp.hpp", "Name": "PiCpp"},
+    {"Type": "file", "Path": "plugins/pi_python.py", "Name": "PiPython"},
+    {"Type": "file", "Path": "plugins/pair_cpp.hpp", "Name": "PairCpp"},
+    {"Type": "file", "Path": "plugins/reject_cpp.hpp", "Name": "RejectCpp"},
+    {"Type": "file", "Path": "plugins/unrelated_cpp.hpp", "Name": "UnrelatedCpp"}
+  ]
+}
