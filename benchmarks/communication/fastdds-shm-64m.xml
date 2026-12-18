@@ -16,4 +16,10 @@
       <useBuiltinTransports>false</useBuiltinTransports>
     </rtps>
   </participant>
+  <data_writer profile_name="writer" is_default_profile="true">
+    <qos><data_sharing><kind>OFF</kind></data_sharing></qos>
+  </data_writer>
+  <data_reader profile_name="reader" is_default_profile="true">
+    <qos><data_sharing><kind>OFF</kind></data_sharing></qos>
+  </data_reader>
 </profiles>

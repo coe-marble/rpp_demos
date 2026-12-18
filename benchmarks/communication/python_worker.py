@@ -7,6 +7,8 @@ from contextlib import ExitStack
 import csv
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 import threading
 import time
@@ -18,13 +20,44 @@ def validate(message, sequence, expected_payload, use_view=False):
     # Keep the response alive until the borrowed field has been checked.
     # A missing view API must fail the diagnostic, never fall back to a copy.
     payload = message.get_data_as_view("payload") if use_view else message.payload
-    valid = message.sequence == sequence and len(payload) == len(expected_payload)
+    validate_payload(message.sequence, payload, sequence, expected_payload)
+
+
+def validate_payload(actual_sequence, payload, sequence, expected_payload):
+    valid = actual_sequence == sequence and len(payload) == len(expected_payload)
     if sequence == 0:
         valid = valid and payload == expected_payload
     elif payload:
         valid = valid and payload[0] == 0x5a and payload[-1] == 0x5a
     if not valid:
         raise RuntimeError("Response sequence/payload mismatch")
+
+
+def native_client(stack, process, config):
+    # Load the extension from the same installation as the component server.
+    directory = str(Path(config["cpp_server"]).resolve().parent)
+    sys.path.insert(0, directory)
+    try:
+        from _rpp_bench_native import Client
+    finally:
+        sys.path.pop(0)
+    child = subprocess.Popen(process.command_args)
+
+    def reap():
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            child.terminate()
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+    stack.callback(reap)
+    client = Client(process.port, config["watchdog_slack_s"] + config["reply_timeout_s"])
+    stack.callback(client.shutdown)
+    return client
 
 
 def rpp(config):
@@ -70,11 +103,14 @@ def rpp(config):
             else:
                 process = ExternalComponentProcess(
                     command=config["python_server"], **arguments)
-            stack.callback(process.close)
-            process.prepare()
-            process.configure_component("benchmark").require_success("configure responder")
-            process.activate_component("benchmark").require_success("activate responder")
-            # Shutdown closes the host and its managed lifecycle outside timing.
+            if config.get("python_mode") in ("native-copy", "native-borrow"):
+                client = native_client(stack, process, config)
+            else:
+                stack.callback(process.close)
+                process.prepare()
+                process.configure_component("benchmark").require_success("configure responder")
+                process.activate_component("benchmark").require_success("activate responder")
+                # Shutdown closes the host and its managed lifecycle outside timing.
 
         from rpp_plugin_types.communication_benchmarks import Endpoint
         size = config["payload_bytes"]
@@ -90,6 +126,23 @@ def rpp(config):
             packet.sequence = sequence
             # The script includes both source and responder dispatches.
             return source.exchange(packet)
+
+        if config.get("python_mode") in ("native-copy", "native-borrow"):
+            borrow = config["python_mode"] == "native-borrow"
+
+            def native_exchange(sequence):
+                packet = request(sequence)
+                reply = (client.exchange(packet.sequence, packet.payload) if borrow else
+                         client.exchange(packet.sequence, packet.payload, borrow=False))
+                validate_payload(reply.sequence, memoryview(reply), sequence, expected_payload)
+                if reply.borrowed != borrow:
+                    raise RuntimeError("Payload ineligible for native borrowing. Refusing mislabeled sample.")
+                return True
+
+            measure(config, native_exchange, serialized_bytes, full_validation=lambda: native_exchange(0),
+                    metadata={"python_mode": config["python_mode"], "reply_access": "view",
+                              "transport": "capnp_rpc_tcp_loopback", "request_borrowed": borrow})
+            return
 
         def exchange(sequence):
             validate(responder.exchange(request(sequence)), sequence, expected_payload, use_view)
@@ -282,7 +335,7 @@ def ros_stream(config, executor, sender, receiver, qos):
 
 def ros(config, echo_only):
     import rclpy
-    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
@@ -313,6 +366,10 @@ def ros(config, echo_only):
                              durability=DurabilityPolicy.VOLATILE)
             run = ros_stream if config["protocol"] == "stream" else ros_topics
             run(config, executor, sender, receiver, qos)
+    except ExternalShutdownException:
+        # The runner stops a persistent echo only after releasing the sender.
+        if not echo_only or config["protocol"] == "stream" or not (Path(config["directory"]) / "release").exists():
+            raise
     finally:
         executor.shutdown()
         for endpoint in reversed(nodes):

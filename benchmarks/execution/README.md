@@ -1,8 +1,9 @@
 # RPP execution benchmarks
 
-Run `./run_all.sh` here for setup, a quick check and A–C in order.
+Run `./run_all.sh` here for setup and A–C in order.
+Use `./run_all.sh --quick-only` for the quick check.
 Use `./setup.sh` for preparation alone, or `./run_all.sh --from B` to
-restart with hierarchy after the quick check. See the [common launcher
+restart with hierarchy. See the [common launcher
 guide](../README.md) for options and output numbering.
 
 The `native`, `hierarchy` and `language` suites share a scalar workload.

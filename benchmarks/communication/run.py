@@ -14,6 +14,7 @@ import sys
 import time
 import uuid
 
+import fastdds_profiles
 from measurement import write_json
 from process_support import (
     await_phase, cpu_delta, cpu_snapshot, pause_between_blocks, results_directory, stop)
@@ -71,7 +72,11 @@ def run_case(config, args):
             child_env["RPP_HOME"] = state["home"]
         commands = []
         roles = [True, False] if config["backend"] == "ros2" and config["placement"] == "subprocess" else [False]
+        transport = config.get("ros_transport")
+        port = fastdds_profiles.loopback_port() if transport == "tcp" else None
         for echo in roles:
+            if transport:
+                child_env = fastdds_profiles.environment(directory, transport, port, echo)
             cmd = command(config, config_path, args, echo=echo)
             commands.append(cmd)
             stream = stack.enter_context((directory / ("echo.log" if echo else "worker.log")).open("w"))
@@ -92,6 +97,12 @@ def run_case(config, args):
             receiver = json.loads((directory / "receiver.json").read_text(encoding="utf-8"))
             if any(receiver[key] != ready[key] for key in ("version", "protocol", "rmw")):
                 raise RuntimeError("ROS receiver has a different version, protocol or RMW")
+        if transport:
+            if ready.get("rmw") != "rmw_fastrtps_cpp":
+                raise RuntimeError("Transport comparison requires rmw_fastrtps_cpp")
+            fastdds_profiles.verify(processes, transport, port)
+            ready["transport"] = fastdds_profiles.TRANSPORTS[transport]
+            write_json(directory / "ready.json", ready)
         roots = [process.pid for process in processes]
         write_json(directory / "artifacts.json", loaded_artifacts(roots))
         before = cpu_snapshot(roots)
@@ -154,8 +165,7 @@ def validate_communication_state(args, parser):
                        / "Endpoint_AdapterClient.py")
             if "executor.owns_current_loop()" not in adapter.read_text(encoding="utf-8"):
                 raise ValueError("Regenerate the Python async adapter with a fresh --state")
-        if os.environ.get("RPP_RPC_BORROW_DATA") == "1" and any(
-                "cpp" in CASES[case][:2] and CASES[case][2] == "subprocess" for case in args.case):
+        if any("cpp" in CASES[case][:2] and CASES[case][2] == "subprocess" for case in args.case):
             adapters = Path(state["home"]) / "interfaces/cpp/rpp_plugin_types/communication_benchmarks"
             for side in ("Server", "Client"):
                 header = adapters / f"Endpoint_Adapter_{side}.hpp"
@@ -263,9 +273,19 @@ def make_plan(args, parser, output):
                             cpp_server=cpp_server, python_server=str(ROOT / "python_server.py"),
                             topic="/rpp_benchmark_" + uuid.uuid4().hex,
                             state=state, directory=str(output / directory), **qos)
+                        if backend == "ros2" and placement == "subprocess":
+                            for transport in args.ros_transport:
+                                block.append(dict(config, ros_transport=transport,
+                                                  directory=str(output / (directory + "-" + transport))))
+                            continue
                         if protocol != "rpc" or sender != "python":
                             block.append(config)
                             continue
+                        if args.native_python or args.native_borrow:
+                            modes = ("native-copy", "native-borrow") if args.native_python else ("native-borrow",)
+                            for variant in modes:
+                                block.append(dict(config, python_mode=variant, reply_access="view",
+                                                  directory=str(output / (directory + "-" + variant))))
                         for mode in args.rpp_python_mode:
                             suffix = "-async" if mode == "async" else ""
                             for access in (("bytes", "view") if args.include_python_view else ("bytes",)):
@@ -286,6 +306,11 @@ def main():
     parser.add_argument("--profiles", type=Path, default=ROOT / "profiles.json")
     parser.add_argument("--profile", nargs="+", help="Profile names; default: every profile")
     parser.add_argument("--rate-hz", type=float, nargs="+", help="Sweep these rates for each selected payload")
+    native = parser.add_mutually_exclusive_group()
+    native.add_argument("--native-python", action="store_true",
+                        help="Include native copy and borrowed requests for remote Python RPC")
+    native.add_argument("--native-borrow", action="store_true",
+                        help="Include just the native borrowed request experiment")
     parser.add_argument("--rpp-python-mode", nargs="+", choices=("sync", "async"), default=["sync"],
                         help="Python subprocess RPC modes to compare (default: sync)")
     parser.add_argument("--include-python-view", action="store_true",
@@ -305,6 +330,8 @@ def main():
     parser.add_argument("--startup-retries", type=int, default=3,
                         help="Extra attempts after a pre-measurement watchdog timeout (default 3)")
     parser.add_argument("--watchdog-slack", type=float, default=15)
+    parser.add_argument("--ros-transport", nargs="+", choices=tuple(fastdds_profiles.TRANSPORTS),
+                        default=["tcp"], help="Fast DDS transports for separate ROS processes")
     parser.add_argument("--ros-qos", nargs="+", choices=tuple(ROS_QOS_MODES),
                         default=["reliable"], help="Sensor QoS is only used for one-way streams")
     parser.add_argument("--cpp-rpp", default="rpp_bench_rpp_cpp")
@@ -324,12 +351,15 @@ def main():
     for name in ("drain", "block_cooldown"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
             parser.error(f"{name} must be nonnegative and finite")
-    for name in ("backend", "case", "profile", "rate_hz", "ros_protocol", "ros_qos", "buffer_policy", "rpp_python_mode"):
+    for name in ("backend", "case", "profile", "rate_hz", "ros_protocol", "ros_qos", "ros_transport", "buffer_policy", "rpp_python_mode"):
         values = getattr(args, name)
         if values and len(set(values)) != len(values):
             parser.error(f"Repeated {name} values would duplicate a condition")
     output = args.output.expanduser().absolute()
     plan = make_plan(args, parser, output)
+    if (args.native_python or args.native_borrow) and not any(
+            c.get("python_mode") == "native-borrow" for c in plan):
+        parser.error("Native Python experiments require a remote Python RPC sender")
     if "async" in args.rpp_python_mode and not any(c.get("python_mode") == "async" for c in plan):
         parser.error("async mode needs an RPP subprocess case with a Python sender")
     if args.include_python_view and not any(case.get("reply_access") == "view" for case in plan):
@@ -353,6 +383,8 @@ def main():
     results, failures, retries = [], [], []
     for index, config in enumerate(plan, 1):
         qos_label = f" {config['ros_qos']}" if config.get("ros_qos") else ""
+        if config.get("ros_transport"):
+            qos_label += f" {config['ros_transport']}"
         access = f" {config['python_mode']} {config['reply_access']}" if config.get("reply_access") else ""
         label = (f"{config['backend']} {config['protocol']}{access}{qos_label} {config['case']} "
                  f"{config['profile']} {config['rate_hz']:g} Hz {config['buffer_policy']} #{config['repeat']}")

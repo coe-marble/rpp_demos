@@ -34,6 +34,32 @@ class PythonModes(unittest.TestCase):
         self.assertEqual({(c["python_mode"], c["reply_access"]) for c in plan if c["backend"] == "rpp"},
                          {("sync", "bytes"), ("sync", "view"), ("async", "bytes"), ("async", "view")})
 
+    def test_borrow_only_has_no_copy_control(self):
+        plan = self.plan("--profile", "medium", "--native-borrow")
+        self.assertEqual({case.get("python_mode") for case in plan if case["backend"] == "rpp"},
+                         {"sync", "native-borrow"})
+
+    def test_native_experiments_have_separate_paths_and_report_columns(self):
+        plan = self.plan("--profile", "medium", "--native-python", "--include-python-view")
+        self.assertEqual(len(plan), 6)
+        self.assertEqual(len({case["directory"] for case in plan}), len(plan))
+        self.assertEqual(len({report.method(case) for case in plan}), len(plan))
+        self.assertEqual({case.get("python_mode") for case in plan if case["backend"] == "rpp"},
+                         {"sync", "native-copy", "native-borrow"})
+
+    def test_transport_comparison_keeps_one_rpc_baseline(self):
+        plan = self.plan("--ros-transport", "tcp", "shm")
+        self.assertEqual(len(plan), 5)
+        self.assertEqual(len({report.method(c) for c in plan}), 5)
+        self.assertEqual(len({c["directory"] for c in plan}), 5)
+        self.assertEqual(sum(c["backend"] == "rpp" for c in plan), 1)
+        for protocol in ("service", "topics"):
+            self.assertEqual({c["ros_transport"] for c in plan if c["protocol"] == protocol},
+                             {"tcp", "shm"})
+        native = self.plan("--case", "cpp_native", "--ros-transport", "tcp", "shm")
+        self.assertEqual(len(native), 3)
+        self.assertFalse(any("ros_transport" in c for c in native))
+
     def test_expired_slots_are_skipped(self):
         with patch.object(measurement.time, "monotonic_ns", side_effect=[0, 0, 3500000, 4000000]):
             schedule = measurement.Schedule({"rate_hz": 1000}, 0.004, True, 1)

@@ -1,6 +1,7 @@
 # RPP and ROS communication benchmarks
 
-Run `./run_all.sh` here for setup, the quick check and D1–D6.
+Run `./run_all.sh` here for setup and D1–D6.
+Use `./run_all.sh --quick-only` for the quick check.
 Use `./setup.sh` to prepare the suite separately. The launcher defaults to
 `$HOME/.cache/rpp-communication-v2`. Use `--dry-run` to preview the sequence
 or `--help` for cooldown and experiment selection options. See the

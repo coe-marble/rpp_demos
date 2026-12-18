@@ -78,7 +78,7 @@ def has_costmap_headers(directory):
             and all((directory / f"capnp_gen/{schema}.capnp.c++").is_file() for schema in schemas))
 
 
-def setup(suite, root, preview):
+def setup(suite, root, preview, native_python=False):
     directory = HERE / suite
     state = fixture_state(suite, root)
     prefix = workspace_setup()
@@ -114,24 +114,28 @@ def setup(suite, root, preview):
                                  "Use matching rpp_cpp and rpp_plugin_registrator installations.")
         generated = f"-DRPP_BENCH_HOME={state / 'home'}"
 
+    extra = []
+    if suite == "communication":
+        extra.append("-DRPP_BENCH_NATIVE_PYTHON=" + ("ON" if native_python else "OFF"))
     run("colcon", "--log-base", root / "log", "build", "--base-paths", source,
         "--build-base", root / "build", "--install-base", root / "install",
         "--packages-select", PACKAGES[suite], "--cmake-args", "-DBUILD_TESTING=OFF",
-        "-DCMAKE_BUILD_TYPE=Release", generated)
+        "-DCMAKE_BUILD_TYPE=Release", generated, *extra)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=["all", *PACKAGES])
     parser.add_argument("--root", type=Path, help="Cache directory (one child per suite for the master)")
+    parser.add_argument("--native-python", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="Print setup steps without changing files")
     args = parser.parse_args()
     root = args.root.expanduser().absolute() if args.root else None
     if args.suite == "all":
         for suite in PACKAGES:
-            setup(suite, suite_root(suite, root), args.dry_run)
+            setup(suite, suite_root(suite, root), args.dry_run, args.native_python)
     else:
-        setup(args.suite, root or default_root(args.suite), args.dry_run)
+        setup(args.suite, root or default_root(args.suite), args.dry_run, args.native_python)
 
 
 if __name__ == "__main__":

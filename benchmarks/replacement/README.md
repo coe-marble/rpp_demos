@@ -1,6 +1,7 @@
 # Runtime replacement in simulation
 
-Run `./run_all.sh` here for setup, the quick check, nominal cases and faults.
+Run `./run_all.sh` here for setup, nominal cases and faults.
+Use `./run_all.sh --quick-only` for the quick check.
 Use `./setup.sh` for preparation alone, or `./run_all.sh --through nominal`
 to omit fault injection. See the [common launcher guide](../README.md) for
 options and output numbering.

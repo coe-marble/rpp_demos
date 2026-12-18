@@ -1,8 +1,8 @@
 # RPP benchmarks
 
 From this directory, `./run_all.sh` runs execution, communication, costmap
-buffers and replacement in order. Each suite runs its own `setup.sh`, quick
-check and full experiments. Use `./setup.sh` to prepare all four without
+buffers and replacement in order. Each suite runs its own `setup.sh` and selected
+experiments. Quick checks run only with `--quick-only`. Use `./setup.sh` to prepare all four without
 starting any measurements.
 
 ```bash
@@ -13,15 +13,20 @@ starting any measurements.
 
 Each directory has the same two entry points. For example, use
 `./execution/run_all.sh` for A–C, or `./communication/run_all.sh --from D3`
-to repeat D3 onward after a fresh quick check. At the top level,
+to repeat D3 onward without a quick check. At the top level,
 `./run_all.sh --from D2` runs D2–D6, costmap buffers and replacement in a
 new results directory. See `--help` for selectors.
 The replacement fault phase deliberately stops its own Python component host.
 
+Communication benchmarks compare RPP RPC against ROS 2 over TCP loopback
+and separately against Fast DDS shared memory (64 MiB). Each RPP workload
+runs once per repetition. Eligible C++ RPC buffers are borrowed automatically.
+D5 compares Python sync and async at 1 and 10 MiB.
+
 After updating the RPC disconnect handling, rebuild the RPP C++ overlay and
 use the matching plugin registrator before running the benchmarks. Setup
 preserves old generated clients in `state` and prepares new ones in
-`state-rpc-v2` when needed. The launcher passes the selected directory to
+`state-rpc-v4` for communication or `state-rpc-v2` for other suites when needed. The launcher passes the selected directory to
 each worker. Previous measurement folders are unchanged.
 
 The master saves results under `~/.cache/rpp-benchmarks/results`. Subsequent

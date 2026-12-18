@@ -32,6 +32,8 @@ def method(config):
         return label + (" · view" if config.get("reply_access") == "view" else "")
     label = {"topics": "topic echo", "service": "service", "stream": "stream"}[kind]
     qos = config.get("reliability", config.get("ros_qos", "unknown"))
+    if config.get("ros_transport"):
+        label += " · " + {"tcp": "TCP", "shm": "SHM 64 MiB"}[config["ros_transport"]]
     return f"ROS {label} · {qos} · depth {config.get('qos_depth', '?')}"
 
 
@@ -250,10 +252,26 @@ REPORT_NOTES = [
 ]
 
 
-def write_comparison_report(root, groups):
+def write_comparison_report(root, groups, environment=None):
     sections = compact_sections(groups)
     introductory = ["Read delivery, scheduling and CPU together with observed latency. "
                     "Expand each comparison for individual measurements and failures."]
+    if environment and "MALLOC_MMAP_THRESHOLD_" in environment:
+        mmap = environment.get("MALLOC_MMAP_THRESHOLD_") or "unset"
+        trim = environment.get("MALLOC_TRIM_THRESHOLD_") or "unset"
+        introductory.append(f"Both frameworks inherit MALLOC_MMAP_THRESHOLD_={mmap}, "
+                            f"MALLOC_TRIM_THRESHOLD_={trim}. See environment.json for other overrides.")
+    if any(metric(entry["result"], "python_mode") in ("native-copy", "native-borrow")
+           for group in groups for entry in group["methods"].values()):
+        introductory.append("Native modes use a synchronous benchmark binding to the C++ RPC client. "
+                            "Both expose a read-only reply view to Python and bypass the generated "
+                            "Python client adapter. Compare native-copy with native-borrow to isolate "
+                            "request borrowing.")
+    if any(metric(entry["result"], "configuration.ros_transport")
+           for group in groups for entry in group["methods"].values()):
+        introductory.append("RPP RPC and ROS TCP use loopback TCP. ROS SHM uses a 64 MiB shared-memory "
+                            "segment. Both Fast DDS profiles disable data sharing. One-way stream age "
+                            "is separate from request/reply latency.")
     if any(entry["startup_timeouts"] for group in groups for entry in group["methods"].values()):
         introductory.append("Initial startup timeouts count each affected repetition once, including "
                             "those that recovered. All startup timeouts include repeated attempts. "
@@ -365,7 +383,7 @@ def write_report(root, results, output=None):
         "p999_us", "max_us", "scheduled_p99_us", "scheduled_max_us", "application_bandwidth_Bps",
         "serialized_equivalent_bandwidth_Bps", "cpu_pct_one_core", "cpu_low_resolution",
         "duration_s", "warmup_s", "reply_timeout_s", "drain_s", "source_elapsed_s", "elapsed_s",
-        "ros_qos", "reliability", "qos_depth", "rmw", "cpu_us_per_successful_exchange",
+        "ros_qos", "reliability", "qos_depth", "rmw", "transport", "ros_transport", "cpu_us_per_successful_exchange",
         "sender_cpu_us_per_success", "receiver_cpu_us_per_success",
     ]
     with (output / "summary.csv").open("w", newline="", encoding="utf-8") as stream:
@@ -377,7 +395,8 @@ def write_report(root, results, output=None):
             row.update({key: value for key, value in result[latency].items() if key in fields})
             row.update(latency_kind=latency, scheduled_max_us=result["scheduled_" + latency]["max_us"],
                        scheduled_p99_us=result["scheduled_" + latency]["p99_us"],
-                       rmw=result["endpoint"].get("rmw"), cpu_pct_one_core=result["cpu"]["percent_one_core"],
+                       rmw=result["endpoint"].get("rmw"), transport=result["endpoint"].get("transport"),
+                       cpu_pct_one_core=result["cpu"]["percent_one_core"],
                        cpu_low_resolution=result["cpu"]["low_resolution"])
             writer.writerow(row)
     groups = pair_results(root, results)
@@ -385,7 +404,9 @@ def write_report(root, results, output=None):
     write_json(output / "aggregates.json", [
         aggregate_scenario(repetitions) for section in compact_sections(groups)
         for repetitions in section["scenarios"]])
-    write_comparison_report(output, groups)
+    manifest = root / "environment.json"
+    environment = json.loads(manifest.read_text(encoding="utf-8")).get("environment") if manifest.exists() else None
+    write_comparison_report(output, groups, environment)
 
 
 def main():

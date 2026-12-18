@@ -76,7 +76,8 @@ def run_environment(args, plan):
     record.update(seed=args.seed, randomization="shuffle within repetition",
                   arguments=sys.argv[1:], repositories=repositories(),
                   profiles_sha256=fingerprint(args.profiles))
-    for name in ("RPP_RPC_BORROW_DATA", "RMW_FASTRTPS_USE_QOS_FROM_XML", "RMW_FASTRTPS_PUBLICATION_MODE",
+    for name in ("MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_", "GLIBC_TUNABLES", "LD_PRELOAD",
+                 "RMW_FASTRTPS_USE_QOS_FROM_XML", "RMW_FASTRTPS_PUBLICATION_MODE",
                  "ROS_AUTOMATIC_DISCOVERY_RANGE", "ROS_STATIC_PEERS", "ROS_SECURITY_ENABLE"):
         record["environment"][name] = os.environ.get(name)
     paths = [Path(sys.executable), *ROOT.glob("*.py"), *(ROOT / "cpp").glob("*.?pp"),
@@ -85,6 +86,12 @@ def run_environment(args, plan):
         value = os.environ.get(name, "").removeprefix("file://")
         if value and not value.lstrip().startswith("<") and Path(value).is_file():
             paths.append(Path(value))
+    transports = sorted({case["ros_transport"] for case in plan if case.get("ros_transport")})
+    if transports:
+        record["ros_subprocess"] = dict(rmw="rmw_fastrtps_cpp", transports=transports,
+                                        profiles="sender.xml and receiver.xml per run")
+    if "shm" in transports:
+        paths.append(ROOT / "fastdds-shm-64m.xml")
     record["compile_commands"] = {}
     for backend, executable in (("ros2", args.cpp_ros), ("rpp", args.cpp_rpp)):
         if not any(case["backend"] == backend and "cpp" in (case["sender"], case["receiver"])

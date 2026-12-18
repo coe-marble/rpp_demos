@@ -35,7 +35,8 @@ PHASES = {
         "D1-general": ["--ros-protocol", "service", "topics", "--buffer-policy", "reuse"],
         "D2-payload": ["--profiles", HERE / "communication/sweep.json", "--case", *REMOTE,
                        "--ros-protocol", "service", "--buffer-policy", "reuse"],
-        "D3-frequency": ["--profile", "medium", "--rate-hz", "10", "30", "60", "100", "200", "400",
+        "D3-frequency": ["--profiles", HERE / "communication/sweep.json", "--profile", "kib_64",
+                         "--rate-hz", "10", "30", "60", "100", "200", "400", "1000", "2000",
                          "--case", *REMOTE, "--ros-protocol", "service", "--buffer-policy", "reuse"],
         "D4-allocation": ["--profile", "medium", "large_slow", "--rate-hz", "30",
                           "--case", "cpp_native", "cpp_subprocess", "cpp_to_python",
@@ -75,8 +76,13 @@ def parse_args():
     parser.add_argument("--output", type=Path, help="Results path, numbered if taken (default ROOT/results)")
     parser.add_argument("--cooldown", type=int, default=60, help="Seconds between phases or suites (60)")
     parser.add_argument("--block-cooldown", type=int, default=15, help="Seconds between repetitions (15)")
-    parser.add_argument("--repeats", type=int, default=10, help="Repetitions after the quick check (10)")
+    parser.add_argument("--repeats", type=int, default=10, help="Repetitions per selected experiment (10)")
     if "communication" in suites:
+        parser.add_argument("--large-payload-allocator", action="store_true",
+                            help="Use the same glibc large-payload profile for all communication workers")
+        parser.add_argument("--native-python", action=argparse.BooleanOptionalAction, default=None,
+                            help="D5 includes native borrowing by default. --native-python adds the "
+                                 "copy control. --no-native-python skips both native cases.")
         parser.add_argument("--startup-retries", type=int,
                             help="Communication retries before measurement (default 3, 0 disables)")
     parser.add_argument("--from", dest="first", choices=list(ranges))
@@ -94,6 +100,9 @@ def parse_args():
         parser.error("--from must precede or equal --through")
     if args.root:
         args.root = args.root.expanduser().absolute()
+    has_d5 = not args.quick_only and "D5-python" in names[first:last + 1]
+    if getattr(args, "native_python", False) and not has_d5:
+        parser.error("--native-python requires D5")
     return args, names[first:last + 1]
 
 
@@ -191,6 +200,11 @@ def run_all(sequence, args, names):
                    "--from", selected[0], "--through", selected[-1]]
         if args.quick_only:
             command.append("--quick-only")
+        if name == "communication":
+            if args.large_payload_allocator:
+                command.append("--large-payload-allocator")
+            if args.native_python is not None:
+                command.append("--native-python" if args.native_python else "--no-native-python")
         if name == "communication" and args.startup_retries is not None:
             command.extend(["--startup-retries", str(args.startup_retries)])
         sequence.run(name, command, launcher=True)
@@ -202,7 +216,7 @@ def worker_options(suite, root, phase):
         return ["--worker", prefix / "lib" / PACKAGES[suite] / "costmap_buffers"]
     options = ["--state", fixture_state(suite, root)]
     if suite == "communication":
-        ros = ["--cpp-ros", prefix / "bin/rpp_bench_ros_cpp"]
+        ros = ["--cpp-ros", prefix / "bin/rpp_bench_ros_cpp", "--ros-transport", "tcp", "shm"]
         if phase == "D6-streaming":
             return ros
         return [*options, *ros, "--cpp-rpp", prefix / "bin/rpp_bench_rpp_cpp"]
@@ -211,13 +225,18 @@ def worker_options(suite, root, phase):
 
 def run_suite(sequence, args, root, names):
     directory = HERE / args.suite
-    if not sequence.run("setup", ["bash", directory / "setup.sh", "--root", root], launcher=True):
+    setup = ["bash", directory / "setup.sh", "--root", root]
+    native = "D5-python" in names and not args.quick_only and args.native_python is not False
+    if native:
+        setup.append("--native-python")
+    if not sequence.run("setup", setup, launcher=True):
         sequence.log(f"Skipping {args.suite} measurements because setup failed.")
         return
     environment = ["bash", HERE / "with_environment.sh", root / "install/setup.bash"]
-    phases = {"quick": QUICK[args.suite]}
-    if not args.quick_only:
-        phases.update({name: PHASES[args.suite][name] for name in names})
+    if args.quick_only:
+        phases = {"quick": QUICK[args.suite]}
+    else:
+        phases = {name: PHASES[args.suite][name] for name in names}
     if "D5-python" in phases:
         check = [*environment, "python3", "-c",
                  "from importlib.metadata import version\nfrom packaging.version import Version\n"
@@ -227,14 +246,19 @@ def run_suite(sequence, args, root, names):
             sequence.log("Skipping D5-python because its dependency check failed.")
             del phases["D5-python"]
 
-    for name, options in phases.items():
-        if name != "quick":
+    for index, (name, options) in enumerate(phases.items()):
+        if index:
             sequence.pause()
         if name == "faults":
             sequence.log("The external_loss case deliberately exits its own Python component host.")
         if args.suite == "communication" and args.startup_retries is not None:
             options = [*options, "--startup-retries", str(args.startup_retries)]
-        sequence.run(name, [*environment, "python3", "-u", directory / "run.py",
+        launcher = list(environment)
+        if name == "D5-python" and native:
+            options = [*options, "--native-python" if args.native_python else "--native-borrow"]
+        if getattr(args, "large_payload_allocator", False):
+            launcher.extend(["python3", "-m", "rpp_py.allocator"])
+        sequence.run(name, [*launcher, "python3", "-u", directory / "run.py",
                             "--output", sequence.output / name, *worker_options(args.suite, root, name),
                             "--repeats", "1" if name == "quick" else str(args.repeats),
                             "--block-cooldown", str(args.block_cooldown), *options])
