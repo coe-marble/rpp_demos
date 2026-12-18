@@ -40,4 +40,13 @@ class FixtureSelectionTests(unittest.TestCase):
             header.parent.mkdir(parents=True)
             header.write_text("rpp::wait_for_rpc_response(request.send(), io.waitScope)")
             (state / "state.json").write_text("{}")
+            self.assertEqual(fixture_state("communication", root), root / "state-rpc-v4")
+            header.write_text("rpp::wait_for_rpc_response rpp::try_write_rpc_struct")
+            self.assertNotEqual(fixture_state("communication", root), state)
+            header.with_name("Endpoint_Adapter_Server.hpp").write_text("rpp::try_write_rpc_struct")
+            self.assertNotEqual(fixture_state("communication", root), state)
+            adapter = (state / "home/interfaces/python/rpp_plugin_types/communication_benchmarks"
+                       / "Endpoint_AdapterClient.py")
+            adapter.parent.mkdir(parents=True)
+            adapter.write_text("executor.owns_current_loop()")
             self.assertEqual(fixture_state("communication", root), state)

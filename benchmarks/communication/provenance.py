@@ -76,7 +76,7 @@ def run_environment(args, plan):
     record.update(seed=args.seed, randomization="shuffle within repetition",
                   arguments=sys.argv[1:], repositories=repositories(),
                   profiles_sha256=fingerprint(args.profiles))
-    for name in ("RMW_FASTRTPS_USE_QOS_FROM_XML", "RMW_FASTRTPS_PUBLICATION_MODE",
+    for name in ("RPP_RPC_BORROW_DATA", "RMW_FASTRTPS_USE_QOS_FROM_XML", "RMW_FASTRTPS_PUBLICATION_MODE",
                  "ROS_AUTOMATIC_DISCOVERY_RANGE", "ROS_STATIC_PEERS", "ROS_SECURITY_ENABLE"):
         record["environment"][name] = os.environ.get(name)
     paths = [Path(sys.executable), *ROOT.glob("*.py"), *(ROOT / "cpp").glob("*.?pp"),

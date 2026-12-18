@@ -11,7 +11,7 @@ from pathlib import Path
 import threading
 import time
 
-from measurement import WARMUP_SEQUENCE, measure, wait_file, write_json
+from measurement import WARMUP_SEQUENCE, async_window, measure, wait_file, write_json
 
 
 def validate(message, sequence, expected_payload, use_view=False):
@@ -85,12 +85,34 @@ def rpp(config):
         schema = get_struct_class("communication_benchmarks", "Packet")
         serialized_bytes = len(schema.new_message(**prepared.as_dict()).to_bytes())
 
-        def exchange(sequence):
+        def request(sequence):
             packet = Endpoint.Packet(sequence=0, payload=b"\x5a" * size) if fresh else prepared
             packet.sequence = sequence
             # The script includes both source and responder dispatches.
-            validate(responder.exchange(source.exchange(packet)), sequence, expected_payload, use_view)
+            return source.exchange(packet)
+
+        def exchange(sequence):
+            validate(responder.exchange(request(sequence)), sequence, expected_payload, use_view)
             return True
+
+        if config.get("python_mode") == "async":
+            # Submit a whole window once. File barriers and process lifecycle stay
+            # on the worker thread, and the RPC loop remains free between releases.
+            executor = responder._component_call_executor
+
+            async def exchange_async(sequence):
+                reply = await responder.exchange_async(request(sequence))
+                validate(reply, sequence, expected_payload, use_view)
+                return True
+
+            def run_window(*args, **kwargs):
+                return executor.call(async_window(*args, **kwargs))
+
+            measure(config, exchange_async, serialized_bytes,
+                    full_validation=lambda: executor.call(exchange_async(0)), run_window=run_window,
+                    metadata={"reply_access": config["reply_access"], "python_mode": "async",
+                              "transport": "capnp_rpc_tcp_loopback"})
+            return
 
         transport = "direct_plugin_calls" if placement == "native" else "capnp_rpc_tcp_loopback"
         measure(config, exchange, serialized_bytes, full_validation=lambda: exchange(0),

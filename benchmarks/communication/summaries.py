@@ -159,6 +159,7 @@ def summarize(directory):
         "placement": config["placement"], "payload_bytes": config["payload_bytes"],
         "serialized_message_bytes": ready["serialized_message_bytes"], "endpoint": ready,
         "version": version, "protocol": protocol(config), "buffer_policy": config.get("buffer_policy", "legacy"),
+        "python_mode": config.get("python_mode"),
         "reply_access": config.get("reply_access"), "preflight_success": ready.get("preflight_success"),
         "requested_rate_hz": rate, "offered_hz": attempts / source_elapsed, "elapsed_s": elapsed,
         "source_elapsed_s": source_elapsed, "attempts": attempts, "scheduled_slots": slots,
@@ -179,7 +180,7 @@ def summarize(directory):
             "case", "backend", "profile", "repeat", "sender", "receiver", "placement",
             "payload_bytes", "rate_hz", "duration_s", "warmup_s", "ros_qos", "reliability",
             "qos_depth", "reply_timeout_s", "startup_timeout_s", "watchdog_slack_s", "drain_s",
-            "reply_access", "protocol", "buffer_policy", "version") if key in config},
+            "reply_access", "python_mode", "protocol", "buffer_policy", "version") if key in config},
     }
     result.update(cpu_costs(cpu, successful))
     return result

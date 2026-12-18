@@ -33,7 +33,20 @@ def suite_root(suite, master_root):
 def has_current_client(suite, state):
     header = (state / "home/interfaces/cpp/rpp_plugin_types" / f"{suite}_benchmarks"
               / f"{CLIENT_TYPES[suite]}_Adapter_Client.hpp")
-    return header.is_file() and "rpp::wait_for_rpc_response" in header.read_text(encoding="utf-8")
+    if not header.is_file():
+        return False
+    client = header.read_text(encoding="utf-8")
+    if "rpp::wait_for_rpc_response" not in client:
+        return False
+    if suite == "communication":
+        server = header.with_name("Endpoint_Adapter_Server.hpp")
+        python_client = (state / "home/interfaces/python/rpp_plugin_types/communication_benchmarks"
+                         / "Endpoint_AdapterClient.py")
+        return (python_client.is_file()
+                and "executor.owns_current_loop()" in python_client.read_text(encoding="utf-8")
+                and "rpp::try_write_rpc_struct" in client and server.is_file()
+                and "rpp::try_write_rpc_struct" in server.read_text(encoding="utf-8"))
+    return True
 
 
 def fixture_state(suite, root):
@@ -43,7 +56,7 @@ def fixture_state(suite, root):
     # The generated adapters are compiled during preparation, separately from
     # the worker. Keep old registrations intact for reproducing prior runs.
     if (state / "state.json").is_file() and not has_current_client(suite, state):
-        return root / "state-rpc-v2"
+        return root / ("state-rpc-v4" if suite == "communication" else "state-rpc-v2")
     return state
 
 

@@ -26,7 +26,10 @@ def method(config):
     if kind == "direct":
         return "RPP direct"
     if kind == "rpc":
-        return "RPP RPC · view" if config.get("reply_access") == "view" else "RPP RPC"
+        label = "RPP RPC"
+        if config.get("sender") == "python":
+            label += " · " + config.get("python_mode", "sync")
+        return label + (" · view" if config.get("reply_access") == "view" else "")
     label = {"topics": "topic echo", "service": "service", "stream": "stream"}[kind]
     qos = config.get("reliability", config.get("ros_qos", "unknown"))
     return f"ROS {label} · {qos} · depth {config.get('qos_depth', '?')}"
@@ -353,7 +356,7 @@ def write_report(root, results, output=None):
     output = output or root
     write_json(output / "summary.json", results)
     fields = [
-        "version", "backend", "protocol", "case", "profile", "repeat", "buffer_policy", "reply_access",
+        "version", "backend", "protocol", "case", "profile", "repeat", "buffer_policy", "reply_access", "python_mode",
         "payload_bytes", "serialized_message_bytes", "requested_rate_hz", "offered_hz", "achieved_hz",
         "preflight_success", "scheduled_slots", "attempts", "successful", "missed_schedule_slots",
         "delivery_fraction", "schedule_completion_fraction", "within_period", "within_period_fraction",

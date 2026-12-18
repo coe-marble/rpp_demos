@@ -149,6 +149,18 @@ def validate_communication_state(args, parser):
     try:
         state = json.loads(manifest.read_text(encoding="utf-8"))
         scripts = state["scripts"]
+        if "async" in args.rpp_python_mode:
+            adapter = (Path(state["home"]) / "interfaces/python/rpp_plugin_types/communication_benchmarks"
+                       / "Endpoint_AdapterClient.py")
+            if "executor.owns_current_loop()" not in adapter.read_text(encoding="utf-8"):
+                raise ValueError("Regenerate the Python async adapter with a fresh --state")
+        if os.environ.get("RPP_RPC_BORROW_DATA") == "1" and any(
+                "cpp" in CASES[case][:2] and CASES[case][2] == "subprocess" for case in args.case):
+            adapters = Path(state["home"]) / "interfaces/cpp/rpp_plugin_types/communication_benchmarks"
+            for side in ("Server", "Client"):
+                header = adapters / f"Endpoint_Adapter_{side}.hpp"
+                if "rpp::try_write_rpc_struct" not in header.read_text(encoding="utf-8"):
+                    raise ValueError(f"Regenerate {header.name} for RPC borrowing with a fresh --state")
         # Both suites have a python_native script. Only the communication
         # script has a source endpoint, so checking its name alone is unsafe.
         for case in args.case:
@@ -251,12 +263,15 @@ def make_plan(args, parser, output):
                             cpp_server=cpp_server, python_server=str(ROOT / "python_server.py"),
                             topic="/rpp_benchmark_" + uuid.uuid4().hex,
                             state=state, directory=str(output / directory), **qos)
-                        block.append(config)
-                        if protocol == "rpc" and sender == "python":
-                            config["reply_access"] = "bytes"
-                            if args.include_python_view:
-                                block.append(dict(config, reply_access="view",
-                                                  directory=str(output / (directory + "-view"))))
+                        if protocol != "rpc" or sender != "python":
+                            block.append(config)
+                            continue
+                        for mode in args.rpp_python_mode:
+                            suffix = "-async" if mode == "async" else ""
+                            for access in (("bytes", "view") if args.include_python_view else ("bytes",)):
+                                path = directory + suffix + ("-view" if access == "view" else "")
+                                block.append(dict(config, python_mode=mode, reply_access=access,
+                                                  directory=str(output / path)))
         randomizer.shuffle(block)
         plan.extend(block)
     return plan
@@ -271,6 +286,8 @@ def main():
     parser.add_argument("--profiles", type=Path, default=ROOT / "profiles.json")
     parser.add_argument("--profile", nargs="+", help="Profile names; default: every profile")
     parser.add_argument("--rate-hz", type=float, nargs="+", help="Sweep these rates for each selected payload")
+    parser.add_argument("--rpp-python-mode", nargs="+", choices=("sync", "async"), default=["sync"],
+                        help="Python subprocess RPC modes to compare (default: sync)")
     parser.add_argument("--include-python-view", action="store_true",
                         help="Also validate RPP Python RPC responses through a borrowed pycapnp view")
     parser.add_argument("--repeats", type=int, default=5)
@@ -307,12 +324,14 @@ def main():
     for name in ("drain", "block_cooldown"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
             parser.error(f"{name} must be nonnegative and finite")
-    for name in ("backend", "case", "profile", "rate_hz", "ros_protocol", "ros_qos", "buffer_policy"):
+    for name in ("backend", "case", "profile", "rate_hz", "ros_protocol", "ros_qos", "buffer_policy", "rpp_python_mode"):
         values = getattr(args, name)
         if values and len(set(values)) != len(values):
             parser.error(f"Repeated {name} values would duplicate a condition")
     output = args.output.expanduser().absolute()
     plan = make_plan(args, parser, output)
+    if "async" in args.rpp_python_mode and not any(c.get("python_mode") == "async" for c in plan):
+        parser.error("async mode needs an RPP subprocess case with a Python sender")
     if args.include_python_view and not any(case.get("reply_access") == "view" for case in plan):
         parser.error("--include-python-view needs an RPP subprocess case with a Python sender")
     if args.plan:
@@ -334,7 +353,7 @@ def main():
     results, failures, retries = [], [], []
     for index, config in enumerate(plan, 1):
         qos_label = f" {config['ros_qos']}" if config.get("ros_qos") else ""
-        access = f" {config['reply_access']}" if config.get("reply_access") else ""
+        access = f" {config['python_mode']} {config['reply_access']}" if config.get("reply_access") else ""
         label = (f"{config['backend']} {config['protocol']}{access}{qos_label} {config['case']} "
                  f"{config['profile']} {config['rate_hz']:g} Hz {config['buffer_policy']} #{config['repeat']}")
         print(f"[{index}/{len(plan)}] {label}", flush=True)

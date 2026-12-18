@@ -6,11 +6,17 @@ import os
 from pathlib import Path
 
 from rpp_plugin_types.replacement_benchmarks import Regulator
+from rpp_py.capnp_schema import get_struct_class
 from rpp_py.lifecycle import CallbackResult
 from rpp_schema.replacement_benchmarks import IntegralState
 
 
 class PiPython(Regulator):
+    def on_configure(self, context) -> CallbackResult:
+        # Prime the adapter's process-local schema cache before timed handover.
+        get_struct_class("replacement_benchmarks", "IntegralState")
+        return CallbackResult()
+
     def on_activate(self, state: IntegralState | None = None) -> CallbackResult:
         self.integral = state.integral if state is not None else 0.0
         return CallbackResult()

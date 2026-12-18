@@ -42,7 +42,7 @@ PHASES = {
                           "--ros-protocol", "service", "topics", "--buffer-policy", "reuse", "fresh"],
         "D5-python": ["--profile", "medium", "large_slow", "--rate-hz", "30",
                       "--case", "python_to_cpp", "python_subprocess", "--ros-protocol", "service", "topics",
-                      "--buffer-policy", "reuse", "--include-python-view"],
+                      "--buffer-policy", "reuse", "--rpp-python-mode", "sync", "async", "--include-python-view"],
         "D6-streaming": ["--backend", "ros2", "--ros-protocol", "stream", "--ros-qos", "reliable", "sensor",
                          "--case", *REMOTE, "--profile", "medium", "large_slow", "--rate-hz", "30"],
     },
