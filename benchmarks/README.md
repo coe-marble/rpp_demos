@@ -13,14 +13,30 @@ starting any measurements.
 
 Each directory has the same two entry points. For example, use
 `./execution/run_all.sh` for A–C, or `./communication/run_all.sh --from D3`
-to repeat D3 onward after a fresh quick check. See `--help` for selectors.
+to repeat D3 onward after a fresh quick check. At the top level,
+`./run_all.sh --from D2` runs D2–D6, costmap buffers and replacement in a
+new results directory. See `--help` for selectors.
 The replacement fault phase deliberately stops its own Python component host.
+
+After updating the RPC disconnect handling, rebuild the RPP C++ overlay and
+use the matching plugin registrator before running the benchmarks. Setup
+preserves old generated clients in `state` and prepares new ones in
+`state-rpc-v2` when needed. The launcher passes the selected directory to
+each worker. Previous measurement folders are unchanged.
 
 The master saves results under `~/.cache/rpp-benchmarks/results`. Subsequent
 launches reserve `results (2)`, `results (3)` and so on. Use `--output DIR`
 to choose a different base name. A standalone suite uses its own cache.
 The default is ten repetitions, 60 seconds between phases and 15 seconds
 between repetition blocks. Set either cooldown to zero to disable it.
+
+Failed measurements stay in the phase's `failures.json`. The launcher continues
+with independent phases and suites, then lists failed steps in
+`sequence_failures.json` and exits with status 1 if any remain. Failed setup
+skips the affected suite. Ctrl+C still stops the sequence immediately.
+Communication retries a watchdog timeout before measurement up to three
+times. Use `--startup-retries 0` to disable this. See `retries.json` in the
+affected phase for each attempt.
 
 ## Setup and measurement guides
 

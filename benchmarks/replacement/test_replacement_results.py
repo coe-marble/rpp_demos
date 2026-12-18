@@ -53,6 +53,23 @@ class ReplacementAccounting(unittest.TestCase):
             self.assertEqual(result["target"]["during"]["deadline_misses"], 1)
             self.assertEqual(result["sibling"]["all"]["deadline_misses"], 0)
 
+    def test_confirmed_host_exit_allows_explicit_unload_and_fallback(self):
+        trace = switch_trace(True)
+        trace.update(recovered=True, rpc_failed=True, fault_ns=24)
+        del trace["after"]["source"]
+        trace["phases"] = {
+            "stop_lost_host": {"start_ns": 33, "end_ns": 33, "success": False},
+            "unload_lost_host": {"start_ns": 33, "end_ns": 34, "success": True},
+            "recover_native": {"start_ns": 34, "end_ns": 34, "success": True},
+        }
+        config = {"case": "external_loss", "period_ns": 10}
+        result = summarize_cycle(config, trace)
+        self.assertEqual(result["issues"], [])
+        self.assertTrue(result["state_preserved"])
+        self.assertEqual(result["fault_to_output_ns"], 18)
+        trace["phases"]["unload_lost_host"]["success"] = False
+        self.assertTrue(summarize_cycle(config, trace)["issues"])
+
     def test_unrecovered_loss_is_censored(self):
         trace = switch_trace(True)
         trace.update(recovered=False, rpc_failed=True, fault_ns=24)

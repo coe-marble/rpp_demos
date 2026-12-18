@@ -153,10 +153,10 @@ def ros_service(config, executor, sender, receiver):
     measure_ros(config, Echo.Request, call)
 
 
-def wait_for_match(config, publisher, replies=None):
+def wait_for_match(config, publisher, subscription=None):
     deadline = time.monotonic() + config["startup_timeout_s"]
     while (not publisher.get_subscription_count() or
-           (replies is not None and not replies.get_publisher_count())):
+           (subscription is not None and not subscription.get_publisher_count())):
         if time.monotonic() >= deadline:
             raise TimeoutError("ROS endpoint discovery timed out")
         time.sleep(0.01)
@@ -167,12 +167,17 @@ def ros_topics(config, executor, sender, receiver, qos):
 
     request_topic = config["topic"] + "/request"
     reply_topic = config["topic"] + "/reply"
+    echo_ready = Path(config["directory"]) / "echo_ready.json"
     if receiver:
         echo = receiver.create_publisher(Packet, reply_topic, qos)
-        receiver.create_subscription(Packet, request_topic, echo.publish, qos)
-    if not sender:
-        executor.spin()
-        return
+        requests = receiver.create_subscription(Packet, request_topic, echo.publish, qos)
+        if not sender:
+            # Match both legs before the first volatile echo, including when
+            # the other process uses the C++ worker.
+            wait_for_match(config, echo, requests)
+            write_json(echo_ready, {"matched": True})
+            executor.spin()
+            return
     received = None
 
     def receive(message):
@@ -182,6 +187,8 @@ def ros_topics(config, executor, sender, receiver, qos):
     publisher = sender.create_publisher(Packet, request_topic, qos)
     replies = sender.create_subscription(Packet, reply_topic, receive, qos)
     wait_for_match(config, publisher, replies)
+    if not receiver:
+        wait_file(echo_ready, timeout=config["startup_timeout_s"])
 
     def send(packet):
         nonlocal received

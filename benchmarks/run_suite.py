@@ -2,14 +2,16 @@
 
 import argparse
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import time
 
 from communication.process_support import results_directory
-from setup_suite import HERE, PACKAGES, default_root, suite_root
+from setup_suite import HERE, PACKAGES, default_root, fixture_state, suite_root
 
 
 REMOTE = ["cpp_subprocess", "python_subprocess", "cpp_to_python", "python_to_cpp"]
@@ -55,8 +57,18 @@ PHASES = {
 
 def parse_args():
     suite = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in PHASES else "all"
-    names = list(PACKAGES if suite == "all" else PHASES[suite])
-    selectors = [name.split("-")[0] for name in names]
+    # A suite name selects its full phase range. The master also accepts a
+    # phase such as D2 so an interrupted campaign can continue across suites.
+    names = []
+    ranges = {}
+    suites = PACKAGES if suite == "all" else [suite]
+    for current in suites:
+        start = len(names)
+        for phase in PHASES[current]:
+            ranges[phase.split("-")[0]] = (len(names), len(names))
+            names.append(phase)
+        if suite == "all":
+            ranges[current] = (start, len(names) - 1)
     parser = argparse.ArgumentParser(prog="run_all.sh", description=__doc__)
     parser.add_argument("suite", choices=["all", *PACKAGES], help=argparse.SUPPRESS)
     parser.add_argument("--root", type=Path, help="Cache root (one child per suite for the master)")
@@ -64,15 +76,20 @@ def parse_args():
     parser.add_argument("--cooldown", type=int, default=60, help="Seconds between phases or suites (60)")
     parser.add_argument("--block-cooldown", type=int, default=15, help="Seconds between repetitions (15)")
     parser.add_argument("--repeats", type=int, default=10, help="Repetitions after the quick check (10)")
-    parser.add_argument("--from", dest="first", choices=selectors, default=selectors[0])
-    parser.add_argument("--through", choices=selectors, default=selectors[-1])
+    if "communication" in suites:
+        parser.add_argument("--startup-retries", type=int,
+                            help="Communication retries before measurement (default 3, 0 disables)")
+    parser.add_argument("--from", dest="first", choices=list(ranges))
+    parser.add_argument("--through", choices=list(ranges))
     parser.add_argument("--quick-only", action="store_true", help="Run setup and quick checks only")
     parser.add_argument("--dry-run", action="store_true", help="Preview without writing, building or sleeping")
     args = parser.parse_args()
     if args.repeats < 1 or min(args.cooldown, args.block_cooldown) < 0:
         parser.error("Use positive repetitions and nonnegative cooldowns")
-    first = selectors.index(args.first)
-    last = selectors.index(args.through)
+    if "communication" in suites and args.startup_retries is not None and args.startup_retries < 0:
+        parser.error("--startup-retries must be nonnegative")
+    first = ranges[args.first][0] if args.first else 0
+    last = ranges[args.through][1] if args.through else len(names) - 1
     if first > last:
         parser.error("--from must precede or equal --through")
     if args.root:
@@ -85,6 +102,7 @@ class Sequence:
         self.output = results_directory(path, preview=preview)
         self.preview = preview
         self.cooldown = cooldown
+        self.failures = []
         self.log(f"Results directory {self.output}")
 
     def log(self, message):
@@ -111,7 +129,7 @@ class Sequence:
         if self.preview:
             if launcher:
                 subprocess.run(command, check=True)
-            return
+            return True
         path = self.output / f"{name}.log"
         with path.open("x", encoding="utf-8") as log:
             with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -120,22 +138,61 @@ class Sequence:
                     print(line, end="", flush=True)
                     log.write(line)
                     log.flush()
-        if process.returncode:
-            self.log(f"Stopped at {name}. See {path}")
-            raise SystemExit(process.returncode)
+        status = process.returncode
+        if status in (-signal.SIGINT, -signal.SIGTERM, 130, 143):
+            self.log(f"Interrupted at {name}. See {path}")
+            raise SystemExit(128 - status if status < 0 else status)
+        if status:
+            # A worker can export a complete report and still flag individual
+            # runs. Defer the nonzero exit until all independent work is done.
+            self.log(f"{name} exited with status {status}. See {path}")
+            if not launcher or not self.read_suite_failures(name):
+                self.failures.append({"step": name, "exit_code": status, "log": str(path)})
+            return False
         self.log(f"Completed {name}")
+        return True
+
+    def read_suite_failures(self, name):
+        # A suite can exit before writing its summary. Retain the launcher
+        # failure in that case, and still run the other suites.
+        path = self.output / name / "sequence_failures.json"
+        try:
+            records = json.loads(path.read_text(encoding="utf-8"))
+            failures = [{"step": f"{name}/{record['step']}", "exit_code": record["exit_code"],
+                         "log": record["log"]} for record in records]
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        self.failures.extend(failures)
+        return bool(failures)
+
+    def finish(self):
+        if self.preview:
+            return
+        if self.failures:
+            summary = self.output / "sequence_failures.json"
+            summary.write_text(json.dumps(self.failures, indent=2) + "\n", encoding="utf-8")
+            self.log(f"Finished with failures. See {summary}")
+            for failure in self.failures:
+                self.log(f"Failed {failure['step']} (exit {failure['exit_code']}). See {failure['log']}")
+            raise SystemExit(1)
+        self.log(f"Finished. Results in {self.output}")
 
 
 def run_all(sequence, args, names):
-    for index, name in enumerate(names):
+    suites = [suite for suite in PACKAGES if any(phase in names for phase in PHASES[suite])]
+    for index, name in enumerate(suites):
         if index:
             sequence.pause()
         cache = suite_root(name, args.root)
+        selected = [phase.split("-")[0] for phase in PHASES[name] if phase in names]
         command = ["bash", HERE / name / "run_all.sh", "--root", cache,
                    "--output", sequence.output / name, "--cooldown", str(args.cooldown),
-                   "--block-cooldown", str(args.block_cooldown), "--repeats", str(args.repeats)]
+                   "--block-cooldown", str(args.block_cooldown), "--repeats", str(args.repeats),
+                   "--from", selected[0], "--through", selected[-1]]
         if args.quick_only:
             command.append("--quick-only")
+        if name == "communication" and args.startup_retries is not None:
+            command.extend(["--startup-retries", str(args.startup_retries)])
         sequence.run(name, command, launcher=True)
 
 
@@ -143,7 +200,7 @@ def worker_options(suite, root, phase):
     prefix = root / "install" / PACKAGES[suite]
     if suite == "costmap_buffers":
         return ["--worker", prefix / "lib" / PACKAGES[suite] / "costmap_buffers"]
-    options = ["--state", root / "state"]
+    options = ["--state", fixture_state(suite, root)]
     if suite == "communication":
         ros = ["--cpp-ros", prefix / "bin/rpp_bench_ros_cpp"]
         if phase == "D6-streaming":
@@ -154,23 +211,29 @@ def worker_options(suite, root, phase):
 
 def run_suite(sequence, args, root, names):
     directory = HERE / args.suite
-    sequence.run("setup", ["bash", directory / "setup.sh", "--root", root], launcher=True)
+    if not sequence.run("setup", ["bash", directory / "setup.sh", "--root", root], launcher=True):
+        sequence.log(f"Skipping {args.suite} measurements because setup failed.")
+        return
     environment = ["bash", HERE / "with_environment.sh", root / "install/setup.bash"]
-    if not args.quick_only and "D5-python" in names:
-        # Catch an incompatible Python environment before spending hours on D1–D4.
-        sequence.run("check-python-view", [*environment, "python3", "-c",
-                     "from importlib.metadata import version\nfrom packaging.version import Version\n"
-                     "if Version(version('pycapnp')) < Version('2.3.0'):\n"
-                     "    raise SystemExit('D5 requires pycapnp 2.3.0 or later')"])
-
     phases = {"quick": QUICK[args.suite]}
     if not args.quick_only:
         phases.update({name: PHASES[args.suite][name] for name in names})
+    if "D5-python" in phases:
+        check = [*environment, "python3", "-c",
+                 "from importlib.metadata import version\nfrom packaging.version import Version\n"
+                 "if Version(version('pycapnp')) < Version('2.3.0'):\n"
+                 "    raise SystemExit('D5 requires pycapnp 2.3.0 or later')"]
+        if not sequence.run("check-python-view", check):
+            sequence.log("Skipping D5-python because its dependency check failed.")
+            del phases["D5-python"]
+
     for name, options in phases.items():
         if name != "quick":
             sequence.pause()
         if name == "faults":
             sequence.log("The external_loss case deliberately exits its own Python component host.")
+        if args.suite == "communication" and args.startup_retries is not None:
+            options = [*options, "--startup-retries", str(args.startup_retries)]
         sequence.run(name, [*environment, "python3", "-u", directory / "run.py",
                             "--output", sequence.output / name, *worker_options(args.suite, root, name),
                             "--repeats", "1" if name == "quick" else str(args.repeats),
@@ -185,8 +248,7 @@ def main():
         run_all(sequence, args, names)
     else:
         run_suite(sequence, args, root, names)
-    if not args.dry_run:
-        sequence.log(f"Finished. Results in {sequence.output}")
+    sequence.finish()
 
 
 if __name__ == "__main__":

@@ -45,12 +45,14 @@ def pair_results(root, results):
     """Match only equivalent workloads and retain missing runs from the plan."""
     groups = {}
 
-    def register(config, result=None, error=None):
+    def register(config, result=None, error=None, startup_timeout=False):
         metadata = scenario_metadata(config)
         key = tuple(metadata.values())
         group = groups.setdefault(key, {"scenario": metadata, "methods": {}})
         name = method(config)
-        entry = group["methods"].setdefault(name, {"result": None, "failure": None})
+        entry = group["methods"].setdefault(name, {"result": None, "failure": None, "startup_timeouts": 0})
+        if startup_timeout:
+            entry["startup_timeouts"] += 1
         if result is not None:
             if entry["result"] is not None:
                 raise ValueError(f"Duplicate measurement for {name} in {metadata}")
@@ -63,10 +65,17 @@ def pair_results(root, results):
             register(config)
     for result in results:
         register(result["configuration"], result=result)
+    if (root / "retries.json").exists():
+        # A retry belongs to the same repetition, even if it succeeded.
+        for retry in read_json(root / "retries.json"):
+            register(retry["config"], startup_timeout=True)
     if (root / "failures.json").exists():
         for failure in read_json(root / "failures.json"):
             if failure.get("config"):
-                register(failure["config"], error=failure["error"])
+                # Older runs recorded only the watchdog message.
+                timeout = failure.get("startup_timeout",
+                                      failure["error"] == "Benchmark watchdog waiting for ready.json")
+                register(failure["config"], error=failure["error"], startup_timeout=timeout)
     return sorted(groups.values(), key=lambda group: (
         group["scenario"]["experiment"], group["scenario"]["payload_bytes"],
         group["scenario"]["requested_hz"], group["scenario"]["case"], group["scenario"]["repeat"]))
@@ -81,6 +90,8 @@ def aggregate_scenario(repetitions):
         measured = [entry["result"] for entry in entries if entry["result"] is not None]
         methods[name] = {
             "planned": len(entries), "measured": len(measured),
+            "initial_startup_timeouts": sum(entry["startup_timeouts"] > 0 for entry in entries),
+            "startup_timeouts": sum(entry["startup_timeouts"] for entry in entries),
             "failed_before_export": sum(entry["failure"] is not None and entry["result"] is None
                                         for entry in entries),
             "result": aggregate(measured),
@@ -150,7 +161,11 @@ def metric_rows(group, columns, *, detailed=False):
         rows.append(["Preflight", *(str(item["preflight_success"]) if item else "—" for item in results)])
     else:
         rows.append(["Measured / planned", *(f"{entry['measured']} / {entry['planned']}" for entry in entries)])
+        rows.append(["Initial startup timeouts", *(str(entry["initial_startup_timeouts"]) for entry in entries)])
         rows.append(["Failed before export", *(str(entry["failed_before_export"]) for entry in entries)])
+    if any(entry and entry["startup_timeouts"] for entry in entries):
+        rows.append(["All startup timeouts", *(str(entry["startup_timeouts"]) if entry else "—"
+                                              for entry in entries)])
 
     def add(title, field, scale=1, digits=2):
         rows.append([title, *(number(metric(item, field), scale, digits) for item in results)])
@@ -236,6 +251,10 @@ def write_comparison_report(root, groups):
     sections = compact_sections(groups)
     introductory = ["Read delivery, scheduling and CPU together with observed latency. "
                     "Expand each comparison for individual measurements and failures."]
+    if any(entry["startup_timeouts"] for group in groups for entry in group["methods"].values()):
+        introductory.append("Initial startup timeouts count each affected repetition once, including "
+                            "those that recovered. All startup timeouts include repeated attempts. "
+                            "Only timed measurements contribute to latency and delivery statistics.")
     if any(group["scenario"]["version"] == 1 for group in groups):
         introductory.append("Historical data retain the original sender allocation and timeout policies. "
                             "The C++ ROS sender copied the packet. Corrected accounting cannot remove that cost.")

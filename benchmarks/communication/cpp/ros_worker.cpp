@@ -95,12 +95,12 @@ void run_service(
 
 void wait_for_match(
   const bench::json & config, const rclcpp::Publisher<Packet>::SharedPtr & publisher,
-  const rclcpp::Subscription<Packet>::SharedPtr & replies = nullptr)
+  const rclcpp::Subscription<Packet>::SharedPtr & subscription = nullptr)
 {
   const auto timeout = config.at("startup_timeout_s").get<double>();
   const auto deadline = bench::now_ns() + static_cast<int64_t>(timeout * 1e9);
   while (publisher->get_subscription_count() == 0 ||
-    (replies && replies->get_publisher_count() == 0))
+    (subscription && subscription->get_publisher_count() == 0))
   {
     if (bench::now_ns() >= deadline) {throw std::runtime_error("ROS discovery timed out");}
     std::this_thread::sleep_for(10ms);
@@ -112,15 +112,21 @@ void run_topics(
   const rclcpp::Node::SharedPtr & source, const rclcpp::Node::SharedPtr & receiver)
 {
   const auto prefix = config.at("topic").get<std::string>();
+  const std::filesystem::path directory = config.at("directory").get<std::string>();
+  const auto echo_ready = directory / "echo_ready.json";
   rclcpp::Subscription<Packet>::SharedPtr requests;
   if (receiver) {
     auto echo = receiver->create_publisher<Packet>(prefix + "/reply", qos);
     requests = receiver->create_subscription<Packet>(prefix + "/request", qos,
         [echo](Packet::UniquePtr request) {echo->publish(std::move(request));});
-  }
-  if (!source) {
-    executor.spin();
-    return;
+    if (!source) {
+      // Discovery is asynchronous on each side. A volatile reply sent before
+      // the echo publisher sees its subscriber can lose the only probe.
+      wait_for_match(config, echo, requests);
+      bench::write_json(echo_ready, {{"matched", true}});
+      executor.spin();
+      return;
+    }
   }
   auto publisher = source->create_publisher<Packet>(prefix + "/request", qos);
   Packet::UniquePtr received;
@@ -128,6 +134,9 @@ void run_topics(
       [&received](Packet::UniquePtr message) {received = std::move(message);});
   wait_for_match(config, publisher, replies);
   const bool local = config.at("placement") == "native";
+  if (!local) {
+    bench::wait_file(echo_ready, config.at("startup_timeout_s").get<double>());
+  }
   const auto bytes = config.at("payload_bytes").get<size_t>();
   const auto send = [&](Packet::UniquePtr & packet) {
       const auto sequence = packet->sequence;

@@ -131,10 +131,16 @@ struct Operation
     trace["decision_ns"] = now_ns();
     trace["rpc_failed"] = !result.first;
     trace["at_failure"] = snapshot(runtime);
-    // Never force an exclusive slot past a failed remote deactivation.
+    // Keep the failed callback visible. Unload must drain the slot and
+    // confirm host exit before it can release a still-active registration.
     auto stopped = phase("stop_lost_host", [&] {
           return runtime.deactivate_component("target", "source");
       });
+    if (!stopped.success) {
+      stopped = phase("unload_lost_host", [&] {
+            return runtime.unload_component("target", "source");
+        });
+    }
     bool recovered = false;
     if (stopped.success) {
       recovered = phase("recover_native", [&] {

@@ -38,6 +38,10 @@ ROS_QOS_MODES = {
 }
 
 
+class StartupTimeout(TimeoutError):
+    """The watchdog expired before the runner released the timed workload."""
+
+
 def command(config, config_path, args, *, echo=False):
     language = config["receiver"] if echo else config["sender"]
     if language == "python":
@@ -76,8 +80,11 @@ def run_case(config, args):
             stack.callback(stop, process)
             processes.append(process)
         write_json(directory / "commands.json", commands)
-        await_phase(directory / "ready.json", processes,
-                    time.monotonic() + args.startup_timeout + args.warmup + args.watchdog_slack)
+        try:
+            await_phase(directory / "ready.json", processes,
+                        time.monotonic() + args.startup_timeout + args.warmup + args.watchdog_slack)
+        except TimeoutError as error:
+            raise StartupTimeout(str(error)) from error
         ready = json.loads((directory / "ready.json").read_text(encoding="utf-8"))
         if any(ready.get(key) != config[key] for key in ("version", "protocol", "buffer_policy")):
             raise RuntimeError("Worker contract mismatch. Rebuild and source the benchmark package.")
@@ -107,6 +114,32 @@ def run_case(config, args):
     result = summarize(directory)
     write_json(directory / "summary.json", result)
     return result
+
+
+def collect_case(config, args, retries, failures):
+    """Keep every attempt, but never replace a measured failure with a better run."""
+    directory = Path(config["directory"])
+    for attempt in range(args.startup_retries + 1):
+        try:
+            result = run_case(config, args)
+        except Exception as error:
+            if isinstance(error, StartupTimeout) and attempt < args.startup_retries:
+                # ExitStack has stopped both workers. New paths and topics
+                # prevent stale signals or late replies from crossing attempts.
+                next_directory = directory.with_name(f"{directory.name}-retry-{attempt + 1}")
+                retries.append({"config": config, "error": str(error),
+                                "retry_directory": str(next_directory)})
+                write_json(directory.parent / "retries.json", retries)
+                print(f"  {error}. Retrying startup {attempt + 1}/{args.startup_retries}", flush=True)
+                config = dict(config, directory=str(next_directory), topic="/rpp_benchmark_" + uuid.uuid4().hex)
+                continue
+            failures.append({"config": config, "error": str(error),
+                             "startup_timeout": isinstance(error, StartupTimeout)})
+            print(f"  FAILED: {error}", file=sys.stderr, flush=True)
+            return None
+        if result["successful"] == 0:
+            failures.append({"config": config, "error": "No successful measured deliveries"})
+        return result
 
 
 def validate_communication_state(args, parser):
@@ -252,6 +285,8 @@ def main():
     parser.add_argument("--ros-protocol", nargs="+", choices=("service", "topics", "stream"),
                         help="Defaults to services and topic echoes for reliable, streams for sensor")
     parser.add_argument("--startup-timeout", type=float, default=30)
+    parser.add_argument("--startup-retries", type=int, default=3,
+                        help="Extra attempts after a pre-measurement watchdog timeout (default 3)")
     parser.add_argument("--watchdog-slack", type=float, default=15)
     parser.add_argument("--ros-qos", nargs="+", choices=tuple(ROS_QOS_MODES),
                         default=["reliable"], help="Sensor QoS is only used for one-way streams")
@@ -267,6 +302,8 @@ def main():
             parser.error(f"{name} must be positive and finite")
     if not math.isfinite(args.warmup) or args.warmup < 0 or args.repeats < 1:
         parser.error("warmup must be nonnegative and repeats must be positive")
+    if args.startup_retries < 0:
+        parser.error("--startup-retries must be nonnegative")
     for name in ("drain", "block_cooldown"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
             parser.error(f"{name} must be nonnegative and finite")
@@ -283,6 +320,7 @@ def main():
         print(json.dumps(plan, indent=2))
         return
     metadata = run_environment(args, plan)
+    metadata["startup_retries"] = args.startup_retries
     if args.include_python_view:
         # Earlier releases leak the owner for each get_data_as_view() call.
         from packaging.version import Version
@@ -293,28 +331,26 @@ def main():
     print(f"Results directory {output}", flush=True)
     write_json(output / "environment.json", metadata)
     write_json(output / "plan.json", plan)
-    results, failures = [], []
+    results, failures, retries = [], [], []
     for index, config in enumerate(plan, 1):
         qos_label = f" {config['ros_qos']}" if config.get("ros_qos") else ""
         access = f" {config['reply_access']}" if config.get("reply_access") else ""
         label = (f"{config['backend']} {config['protocol']}{access}{qos_label} {config['case']} "
                  f"{config['profile']} {config['rate_hz']:g} Hz {config['buffer_policy']} #{config['repeat']}")
         print(f"[{index}/{len(plan)}] {label}", flush=True)
-        try:
-            result = run_case(config, args)
+        result = collect_case(config, args, retries, failures)
+        if result is not None:
             results.append(result)
-            if result["successful"] == 0:
-                failures.append({"config": config, "error": "No successful measured deliveries"})
-        except Exception as error:
-            failures.append({"config": config, "error": str(error)})
-            print(f"  FAILED: {error}", file=sys.stderr, flush=True)
         write_json(output / "failures.json", failures)
         if index < len(plan) and plan[index]["repeat"] == config["repeat"]:
             continue
         write_report(output, results)
         pause_between_blocks(plan, index, args.block_cooldown)
     print(f"Results: {output / 'report.html'} (Markdown: {output / 'report.md'})")
+    print(f"{len(plan)} planned runs, {len(results)} exported, {len(failures)} failed, "
+          f"{len(retries)} startup retries.", flush=True)
     if failures:
+        print(f"See {output / 'failures.json'}", file=sys.stderr)
         raise SystemExit(1)
 
 

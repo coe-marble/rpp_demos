@@ -51,7 +51,10 @@ def lane_stats(trace, slot, period):
 def check_lifecycle(case, trace, problems):
     old = trace["before"]["source"]
     entries = trace["after"]
-    source = entries["source"]
+    source = entries.get("source")
+    if case != "external_loss" and source is None:
+        problems.append("Source registration unexpectedly disappeared")
+        return
     owners = [name for name, row in entries.items() if row["callable"]]
     if not trace["sibling_unchanged"]:
         problems.append("Sibling identity or state changed")
@@ -69,8 +72,21 @@ def check_lifecycle(case, trace, problems):
                 or failed.get("candidate", {}).get("state") != "error"
                 or any(row["callable"] for row in failed.values())):
             problems.append("Unexpected slot state after failed activation")
-    if case == "external_loss" and not trace["rpc_failed"]:
-        problems.append("External host unexpectedly replied")
+    if case == "external_loss":
+        if not trace["rpc_failed"]:
+            problems.append("External host unexpectedly replied")
+        phases = trace["phases"]
+        stopped = phases.get("stop_lost_host", {}).get("success", False)
+        unloaded = phases.get("unload_lost_host", {}).get("success", False)
+        if (source is None) != unloaded:
+            problems.append("Source instance does not match host unload result")
+        if trace.get("recovered"):
+            if not (stopped or unloaded):
+                problems.append("Recovered without stopping or releasing the source")
+            if not phases.get("recover_native", {}).get("success"):
+                problems.append("Missing successful native fallback activation")
+            if entries.get("candidate", {}).get("id") != trace["before"]["candidate"]["id"]:
+                problems.append("Prepared fallback instance changed")
     if case == "composite":
         for tree in (old, source):
             if len(tree["children"]) != 2 or any(c["state"] != "active" for c in tree["children"]):
@@ -98,6 +114,7 @@ def check_lifecycle(case, trace, problems):
     expected = "candidate" if switched else "source"
     if owners != [expected] or entries[expected]["state"] != "active":
         problems.append(f"Expected exclusive ownership by {expected}, found {owners}")
+        return
     incumbent = case in ("reference", "incompatible", "activation_failure")
     if (entries[expected]["id"] == old["id"]) != incumbent or trace["old_id_admitted"] != incumbent:
         problems.append("Unexpected instance identity or old-ID admission")

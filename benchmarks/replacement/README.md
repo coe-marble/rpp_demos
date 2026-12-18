@@ -21,4 +21,9 @@ See the [integration runbook](../../../../rpp_docs/docs/benchmarks/replacement.m
 or [GitHub guide](https://github.com/coe-marble/rpp_docs/blob/develop/docs/benchmarks/replacement.md)
 for isolated preparation, builds, fault injection, metric definitions and limitations.
 The `external_loss` case deliberately exits its own Python component host.
+The worker records the failed RPC and attempts deactivation. If deactivation
+fails, it tries to unload the source before activating the prepared fallback.
+RPP can release a failed remote component once it has drained local calls
+and confirmed the child process exited. A disconnected socket alone is
+insufficient. The fallback uses the last integral captured before the fault.
 Unrecovered service and shutdown failures are preserved and produce a nonzero exit.

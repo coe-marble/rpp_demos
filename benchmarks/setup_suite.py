@@ -17,6 +17,7 @@ PACKAGES = {
     "replacement": "rpp_replacement_benchmarks",
 }
 SCHEMAS = {"execution": "stage", "communication": "transport", "replacement": "regulator"}
+CLIENT_TYPES = {"execution": "Stage", "communication": "Endpoint", "replacement": "Regulator"}
 
 
 def default_root(suite):
@@ -27,6 +28,23 @@ def default_root(suite):
 def suite_root(suite, master_root):
     # With no override, reuse existing standalone installations.
     return master_root / suite if master_root else default_root(suite)
+
+
+def has_current_client(suite, state):
+    header = (state / "home/interfaces/cpp/rpp_plugin_types" / f"{suite}_benchmarks"
+              / f"{CLIENT_TYPES[suite]}_Adapter_Client.hpp")
+    return header.is_file() and "rpp::wait_for_rpc_response" in header.read_text(encoding="utf-8")
+
+
+def fixture_state(suite, root):
+    state = root / "state"
+    if suite not in CLIENT_TYPES:
+        return state
+    # The generated adapters are compiled during preparation, separately from
+    # the worker. Keep old registrations intact for reproducing prior runs.
+    if (state / "state.json").is_file() and not has_current_client(suite, state):
+        return root / "state-rpc-v2"
+    return state
 
 
 def workspace_setup():
@@ -49,7 +67,7 @@ def has_costmap_headers(directory):
 
 def setup(suite, root, preview):
     directory = HERE / suite
-    state = root / "state"
+    state = fixture_state(suite, root)
     prefix = workspace_setup()
 
     def run(*command):
@@ -78,6 +96,9 @@ def setup(suite, root, preview):
             if not (state / "state.json").is_file() or not schema.is_file():
                 raise SystemExit(f"Incomplete or mismatched {suite} state at {state}. "
                                  "Select a fresh --root to prepare this suite.")
+            if not has_current_client(suite, state):
+                raise SystemExit(f"Outdated RPC adapter in {state}. "
+                                 "Use matching rpp_cpp and rpp_plugin_registrator installations.")
         generated = f"-DRPP_BENCH_HOME={state / 'home'}"
 
     run("colcon", "--log-base", root / "log", "build", "--base-paths", source,
