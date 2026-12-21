@@ -65,6 +65,21 @@ class StartupRetries(unittest.TestCase):
         self.assertEqual(self.retries, [])
         self.assertEqual(len(self.failures), 1)
 
+    def test_mutual_tcp_stall_preserves_evidence_without_restarting_workers(self):
+        queues = [{"tx_bytes": 100, "rx_bytes": 200}, {"tx_bytes": 200, "rx_bytes": 100}]
+        with patch.object(run, "await_phase", side_effect=TimeoutError("ready")), \
+                patch.object(run.fastdds_profiles, "stalled_tcp_queues", return_value=queues):
+            with self.assertRaises(run.StartupTimeout) as timeout:
+                run.await_worker_phase(self.root / "ready.json", [], 1, 42000)
+        evidence = json.loads((self.root / "tcp_stall.json").read_text())
+        self.assertEqual(evidence, {"waiting_for": "ready.json", "queues": queues})
+        with patch.object(run, "run_case", side_effect=timeout.exception) as worker:
+            self.assertIsNone(self.collect())
+        worker.assert_called_once()
+        self.assertEqual(self.retries, [])
+        self.assertTrue(self.failures[0]["startup_timeout"])
+        self.assertIn("zero-window", self.failures[0]["error"])
+
     def test_zero_delivery_trace_is_retained_and_flagged(self):
         with patch.object(run, "run_case", return_value={"successful": 0}) as worker:
             self.assertEqual(self.collect()["successful"], 0)

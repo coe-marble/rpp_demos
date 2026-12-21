@@ -10,11 +10,17 @@ import subprocess
 import sys
 import time
 
+from communication import fastdds_profiles
 from communication.process_support import results_directory
 from setup_suite import HERE, PACKAGES, default_root, fixture_state, suite_root
 
 
 REMOTE = ["cpp_subprocess", "python_subprocess", "cpp_to_python", "python_to_cpp"]
+# The alternative TCP profiles require a host with sufficient socket limits.
+# Keep this diagnostic out of the default campaign and its restart ranges.
+TCP_FAIRNESS = ["--tcp-fairness", "--profiles", HERE / "communication/sweep.json",
+                "--profile", "kib_64", "mib_1", "mib_10", "--rate-hz", "30",
+                "--case", *REMOTE, "--ros-protocol", "service", "--buffer-policy", "reuse"]
 QUICK = {
     "execution": ["--warmup-batches", "1", "--batches", "3"],
     "communication": ["--profile", "medium", "--rate-hz", "30", "--ros-protocol", "service", "topics",
@@ -77,12 +83,15 @@ def parse_args():
     parser.add_argument("--cooldown", type=int, default=60, help="Seconds between phases or suites (60)")
     parser.add_argument("--block-cooldown", type=int, default=15, help="Seconds between repetitions (15)")
     parser.add_argument("--repeats", type=int, default=10, help="Repetitions per selected experiment (10)")
+    if suite == "communication":
+        parser.add_argument("--tcp-fairness", action="store_true",
+                            help="Run only the TCP socket buffer and send policy comparison")
     if "communication" in suites:
         parser.add_argument("--large-payload-allocator", action="store_true",
                             help="Use the same glibc large-payload profile for all communication workers")
         parser.add_argument("--native-python", action=argparse.BooleanOptionalAction, default=None,
-                            help="D5 includes native borrowing by default. --native-python adds the "
-                                 "copy control. --no-native-python skips both native cases.")
+                            help="D5 compares native request copying and borrowing by default. "
+                                 "Use --no-native-python to skip both native cases.")
         parser.add_argument("--startup-retries", type=int,
                             help="Communication retries before measurement (default 3, 0 disables)")
     parser.add_argument("--from", dest="first", choices=list(ranges))
@@ -100,9 +109,23 @@ def parse_args():
         parser.error("--from must precede or equal --through")
     if args.root:
         args.root = args.root.expanduser().absolute()
+    if getattr(args, "tcp_fairness", False):
+        if args.first or args.through or args.quick_only or args.native_python:
+            parser.error("--tcp-fairness is a standalone communication experiment")
+        # Check before reserving an output directory or starting setup.
+        if not args.dry_run:
+            try:
+                fastdds_profiles.require_fairness_limits(fastdds_profiles.tcp_buffer_limits())
+            except ValueError as error:
+                parser.error(str(error))
+        return args, ["tcp-fairness"]
     has_d5 = not args.quick_only and "D5-python" in names[first:last + 1]
     if getattr(args, "native_python", False) and not has_d5:
         parser.error("--native-python requires D5")
+    # Resolve the default after phase selection so quick checks and other phases
+    # can still run without the native Python extension.
+    if has_d5 and args.native_python is None:
+        args.native_python = True
     return args, names[first:last + 1]
 
 
@@ -216,7 +239,9 @@ def worker_options(suite, root, phase):
         return ["--worker", prefix / "lib" / PACKAGES[suite] / "costmap_buffers"]
     options = ["--state", fixture_state(suite, root)]
     if suite == "communication":
-        ros = ["--cpp-ros", prefix / "bin/rpp_bench_ros_cpp", "--ros-transport", "tcp", "shm"]
+        ros = ["--cpp-ros", prefix / "bin/rpp_bench_ros_cpp", "--ros-transport", "tcp"]
+        if phase != "tcp-fairness":
+            ros.append("shm")
         if phase == "D6-streaming":
             return ros
         return [*options, *ros, "--cpp-rpp", prefix / "bin/rpp_bench_rpp_cpp"]
@@ -226,14 +251,15 @@ def worker_options(suite, root, phase):
 def run_suite(sequence, args, root, names):
     directory = HERE / args.suite
     setup = ["bash", directory / "setup.sh", "--root", root]
-    native = "D5-python" in names and not args.quick_only and args.native_python is not False
-    if native:
+    if args.suite == "communication" and args.native_python:
         setup.append("--native-python")
     if not sequence.run("setup", setup, launcher=True):
         sequence.log(f"Skipping {args.suite} measurements because setup failed.")
         return
     environment = ["bash", HERE / "with_environment.sh", root / "install/setup.bash"]
-    if args.quick_only:
+    if getattr(args, "tcp_fairness", False):
+        phases = {"tcp-fairness": TCP_FAIRNESS}
+    elif args.quick_only:
         phases = {"quick": QUICK[args.suite]}
     else:
         phases = {name: PHASES[args.suite][name] for name in names}
@@ -254,8 +280,8 @@ def run_suite(sequence, args, root, names):
         if args.suite == "communication" and args.startup_retries is not None:
             options = [*options, "--startup-retries", str(args.startup_retries)]
         launcher = list(environment)
-        if name == "D5-python" and native:
-            options = [*options, "--native-python" if args.native_python else "--native-borrow"]
+        if name == "D5-python" and args.native_python:
+            options = [*options, "--native-python"]
         if getattr(args, "large_payload_allocator", False):
             launcher.extend(["python3", "-m", "rpp_py.allocator"])
         sequence.run(name, [*launcher, "python3", "-u", directory / "run.py",

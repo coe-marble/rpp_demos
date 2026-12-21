@@ -21,7 +21,9 @@ The replacement fault phase deliberately stops its own Python component host.
 Communication benchmarks compare RPP RPC against ROS 2 over TCP loopback
 and separately against Fast DDS shared memory (64 MiB). Each RPP workload
 runs once per repetition. Eligible C++ RPC buffers are borrowed automatically.
-D5 compares Python sync and async at 1 and 10 MiB.
+D5 compares Python sync and async calls at 1 and 10 MiB. It also compares
+native request copying and borrowing by default. Use `--no-native-python`
+to skip both native modes.
 
 After updating the RPC disconnect handling, rebuild the RPP C++ overlay and
 use the matching plugin registrator before running the benchmarks. Setup

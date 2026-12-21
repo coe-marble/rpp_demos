@@ -48,18 +48,49 @@ class SequenceTests(unittest.TestCase):
                                         "--repeats", "1", "--cooldown", "60", failures={})
         self.assertEqual(status, 0)
         self.assertEqual(steps, ["setup", "D1-general"])
+        self.assertNotIn("--native-python", self.commands["setup"])
         sleep.assert_not_called()
 
-    def test_default_d5_borrows_without_allocator_override(self):
-        options = ("--from", "D5", "--through", "D5")
-        _, status = self.launch("communication", *options, failures={})
+    def test_default_d5_compares_native_copy_and_borrow(self):
+        _, status = self.launch("communication", "--from", "D5", "--through", "D5", failures={})
         self.assertEqual(status, 0)
         self.assertIn("--native-python", self.commands["setup"])
-        self.assertIn("--native-borrow", self.commands["D5-python"])
+        self.assertIn("--native-python", self.commands["D5-python"])
+        self.assertNotIn("--native-borrow", self.commands["D5-python"])
         self.assertNotIn("rpp_py.allocator", self.commands["D5-python"])
-        _, status = self.launch("communication", *options, "--no-native-python", failures={})
+
+    def test_tcp_fairness_is_standalone_and_checks_limits_before_setup(self):
+        with patch.object(run_suite.fastdds_profiles, "tcp_buffer_limits",
+                          return_value={"rmem_max": 212992, "wmem_max": 4194304}):
+            steps, status = self.launch("communication", "--tcp-fairness", failures={})
+        self.assertEqual(status, 2)
+        self.assertEqual(steps, [])
+        self.assertFalse(self.output.exists())
+        with patch.object(run_suite.fastdds_profiles, "tcp_buffer_limits",
+                          return_value={"rmem_max": 4194304, "wmem_max": 4194304}):
+            steps, status = self.launch("communication", "--tcp-fairness", failures={})
+        self.assertEqual(status, 0)
+        self.assertEqual(steps, ["setup", "tcp-fairness"])
+        command = self.commands["tcp-fairness"]
+        self.assertIn("--tcp-fairness", command)
+        self.assertIn("tcp", command)
+        self.assertNotIn("shm", command)
+        self.assertNotIn("--native-python", self.commands["setup"])
+
+    def test_master_forwards_native_default_and_opt_out(self):
+        _, status = self.launch("all", failures={})
+        self.assertEqual(status, 0)
+        self.assertIn("--native-python", self.commands["communication"])
+        _, status = self.launch("all", "--no-native-python", failures={})
+        self.assertEqual(status, 0)
+        self.assertIn("--no-native-python", self.commands["communication"])
+
+    def test_d5_opt_out_skips_native_setup_and_both_modes(self):
+        _, status = self.launch("communication", "--from", "D5", "--through", "D5",
+                                "--no-native-python", failures={})
         self.assertEqual(status, 0)
         self.assertNotIn("--native-python", self.commands["setup"])
+        self.assertNotIn("--native-python", self.commands["D5-python"])
         self.assertNotIn("--native-borrow", self.commands["D5-python"])
 
     def test_native_and_allocator_options_follow_d5(self):
@@ -79,6 +110,7 @@ class SequenceTests(unittest.TestCase):
         steps, status = self.launch("communication", "--quick-only", failures={})
         self.assertEqual(status, 0)
         self.assertEqual(steps, ["setup", "quick"])
+        self.assertNotIn("--native-python", self.commands["setup"])
         command = self.commands["quick"]
         self.assertEqual(command[command.index("--repeats") + 1], "1")
 

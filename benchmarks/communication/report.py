@@ -5,7 +5,9 @@ import csv
 import html
 import json
 from pathlib import Path
+from statistics import median
 
+from fastdds_profiles import TCP_FAIRNESS_PROFILES
 from measurement import write_json
 from process_support import results_directory
 from summaries import aggregate, protocol, read_json, summarize
@@ -34,6 +36,13 @@ def method(config):
     qos = config.get("reliability", config.get("ros_qos", "unknown"))
     if config.get("ros_transport"):
         label += " · " + {"tcp": "TCP", "shm": "SHM 64 MiB"}[config["ros_transport"]]
+        if "tcp_buffer_bytes" in config:
+            size = config["tcp_buffer_bytes"]
+            units = f"{size // 1024} KiB" if size < 1048576 else f"{size / 1048576:g} MiB"
+            policy = "non-blocking" if config["tcp_non_blocking_send"] else "blocking"
+            label += f" · {units} · {policy}"
+        elif config.get("tcp_non_blocking_send"):
+            label += " (non-blocking send)"
     return f"ROS {label} · {qos} · depth {config.get('qos_depth', '?')}"
 
 
@@ -43,6 +52,8 @@ def scenario_metadata(config):
         "duration_s", "warmup_s", "reply_timeout_s", "drain_s", "startup_timeout_s", "watchdog_slack_s")}
     metadata.update(requested_hz=config["rate_hz"], experiment=experiment(config),
                     version=config.get("version", 1), buffer_policy=config.get("buffer_policy", "legacy"))
+    if config.get("tcp_fairness"):
+        metadata["tcp_fairness"] = True
     return metadata
 
 
@@ -164,6 +175,9 @@ def metric_rows(group, columns, *, detailed=False):
         rows.append(["Transport", *(metric(item, "endpoint.transport") or "—" for item in results)])
         rows.append(["RMW", *(metric(item, "endpoint.rmw") or "—" for item in results)])
         rows.append(["Preflight", *(str(item["preflight_success"]) if item else "—" for item in results)])
+        if group["scenario"].get("tcp_fairness"):
+            rows.append(["Socket check", *("Verified" if metric(item, "endpoint.tcp_buffers.verified")
+                                            else "Unverified" for item in results)])
     else:
         rows.append(["Measured / planned", *(f"{entry['measured']} / {entry['planned']}" for entry in entries)])
         rows.append(["Initial startup timeouts", *(str(entry["initial_startup_timeouts"]) for entry in entries)])
@@ -223,6 +237,38 @@ def metric_rows(group, columns, *, detailed=False):
     return rows
 
 
+def tcp_fairness_rows(repetitions):
+    """Keep the original timing tables intact. Pair only confirmed sockets in the same block."""
+    blocks = []
+    for group in repetitions:
+        block = {}
+        for entry in group["methods"].values():
+            result = entry["result"]
+            if (entry["failure"] or not metric(result, "endpoint.tcp_buffers.verified")
+                    or not result["preflight_success"] or not result["successful"]):
+                continue
+            config = result["configuration"]
+            key = (config.get("tcp_buffer_bytes"), config.get("tcp_non_blocking_send"))
+            block[key] = result
+        blocks.append(block)
+    small, large, blocking = [(size, policy) for _, size, policy in TCP_FAIRNESS_PROFILES]
+    rpp = (None, None)
+    rows = []
+    for title, baseline, candidate in (
+            ("ROS 208 KiB → 4 MiB, non-blocking", small, large),
+            ("ROS non-blocking → blocking, 4 MiB", large, blocking),
+            ("ROS 4 MiB non-blocking → RPP", large, rpp),
+            ("ROS 4 MiB blocking → RPP", blocking, rpp)):
+        pairs = [(block[baseline], block[candidate]) for block in blocks
+                 if baseline in block and candidate in block and block[baseline]["round_trip"]["mean_us"] > 0]
+        changes = [100 * (b["round_trip"]["mean_us"] / a["round_trip"]["mean_us"] - 1) for a, b in pairs]
+        on_time = [100 * (b["within_period_fraction"] - a["within_period_fraction"]) for a, b in pairs]
+        rows.append([title, f"{len(pairs)} / {len(blocks)}",
+                     f"{median(changes):+.2f}%" if pairs else "—",
+                     f"{median(on_time):+.2f} pp" if pairs else "—"])
+    return rows
+
+
 def workload_label(meta):
     size = (f"{meta['payload_bytes'] / 1048576:g} MiB"
             if meta["payload_bytes"] >= 1048576 and meta["payload_bytes"] % 1048576 == 0
@@ -267,11 +313,29 @@ def write_comparison_report(root, groups, environment=None):
                             "Both expose a read-only reply view to Python and bypass the generated "
                             "Python client adapter. Compare native-copy with native-borrow to isolate "
                             "request borrowing.")
-    if any(metric(entry["result"], "configuration.ros_transport")
-           for group in groups for entry in group["methods"].values()):
+    if any(group["scenario"].get("tcp_fairness") for group in groups):
+        introductory.append("TCP buffer comparison on loopback. Each block contains one RPP control "
+                            "and three ROS service profiles. The first comparison changes the buffer "
+                            "request and the second changes the send policy. Negative RTT changes mean "
+                            "faster replies. Positive pp values mean a higher percentage of scheduled "
+                            "releases completed on time.")
+        introductory.append("Paired changes use medians over repetitions with a successful probe, "
+                            "deliveries and verified sockets on both runs. RPP requires an observed "
+                            "connection. ROS also requires both kernel limits on each endpoint to match "
+                            "twice the requested size. The full tables retain unverified measurements. "
+                            "Inspect tcp_buffers.json for the observed values.")
+    elif any(metric(entry["result"], "configuration.ros_transport")
+             for group in groups for entry in group["methods"].values()):
         introductory.append("RPP RPC and ROS TCP use loopback TCP. ROS SHM uses a 64 MiB shared-memory "
                             "segment. Both Fast DDS profiles disable data sharing. One-way stream age "
                             "is separate from request/reply latency.")
+    if any(metric(entry["result"], "configuration.tcp_non_blocking_send")
+           and not group["scenario"].get("tcp_fairness")
+           for group in groups for entry in group["methods"].values()):
+        introductory.append("The host limits Fast DDS socket buffers below the requested size. "
+                            "ROS TCP request/reply uses non-blocking sends. A full queue can cause "
+                            "fragment loss and reliable DDS retransmission. Compare runs with the "
+                            "same send policy.")
     if any(entry["startup_timeouts"] for group in groups for entry in group["methods"].values()):
         introductory.append("Initial startup timeouts count each affected repetition once, including "
                             "those that recovered. All startup timeouts include repeated attempts. "
@@ -343,6 +407,9 @@ def write_comparison_report(root, groups, environment=None):
             lines.extend([f"### {title} — {placement}", ""])
             page.extend([f"<article class='card'><h3>{html.escape(title)}</h3>",
                          f"<p class='placement'>{html.escape(placement)}</p>"])
+            if scenario.get("tcp_fairness"):
+                table(["Verified pairs", "Median RTT change", "Median on-time change"],
+                      tcp_fairness_rows(repetitions))
             table(columns, metric_rows(group, columns))
             details = "<details><summary>Individual runs and metadata</summary>"
             lines.extend([details, ""])
@@ -383,15 +450,20 @@ def write_report(root, results, output=None):
         "p999_us", "max_us", "scheduled_p99_us", "scheduled_max_us", "application_bandwidth_Bps",
         "serialized_equivalent_bandwidth_Bps", "cpu_pct_one_core", "cpu_low_resolution",
         "duration_s", "warmup_s", "reply_timeout_s", "drain_s", "source_elapsed_s", "elapsed_s",
-        "ros_qos", "reliability", "qos_depth", "rmw", "transport", "ros_transport", "cpu_us_per_successful_exchange",
+        "ros_qos", "reliability", "qos_depth", "rmw", "transport", "ros_transport", "tcp_non_blocking_send",
+        "cpu_us_per_successful_exchange",
         "sender_cpu_us_per_success", "receiver_cpu_us_per_success",
     ]
+    if any(result["configuration"].get("tcp_fairness") for result in results):
+        fields.extend(["tcp_buffer_bytes", "tcp_buffers_verified"])
     with (output / "summary.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         for result in results:
             latency = "one_way" if result["protocol"] == "stream" else "round_trip"
             row = {key: result.get(key, result["configuration"].get(key)) for key in fields}
+            if "tcp_buffers_verified" in fields:
+                row["tcp_buffers_verified"] = metric(result, "endpoint.tcp_buffers.verified")
             row.update({key: value for key, value in result[latency].items() if key in fields})
             row.update(latency_kind=latency, scheduled_max_us=result["scheduled_" + latency]["max_us"],
                        scheduled_p99_us=result["scheduled_" + latency]["p99_us"],

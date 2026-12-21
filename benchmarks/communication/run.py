@@ -15,6 +15,7 @@ import time
 import uuid
 
 import fastdds_profiles
+import tcp_buffers
 from measurement import write_json
 from process_support import (
     await_phase, cpu_delta, cpu_snapshot, pause_between_blocks, results_directory, stop)
@@ -41,6 +42,27 @@ ROS_QOS_MODES = {
 
 class StartupTimeout(TimeoutError):
     """The watchdog expired before the runner released the timed workload."""
+
+    def __init__(self, message, *, retryable=True):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def await_worker_phase(path, processes, deadline, tcp_port):
+    try:
+        await_phase(path, processes, deadline)
+    except TimeoutError as error:
+        # Inspect the pair before ExitStack stops the workers and closes the sockets.
+        queues = fastdds_profiles.stalled_tcp_queues(tcp_port) if tcp_port else None
+        message = str(error)
+        if queues:
+            write_json(path.parent / "tcp_stall.json", {"waiting_for": path.name, "queues": queues})
+            message += " (Fast DDS TCP zero-window probes on both endpoints, see tcp_stall.json)"
+        if path.name == "ready.json":
+            raise StartupTimeout(message, retryable=not queues) from error
+        if queues:
+            raise TimeoutError(message) from error
+        raise
 
 
 def command(config, config_path, args, *, echo=False):
@@ -76,7 +98,10 @@ def run_case(config, args):
         port = fastdds_profiles.loopback_port() if transport == "tcp" else None
         for echo in roles:
             if transport:
-                child_env = fastdds_profiles.environment(directory, transport, port, echo)
+                child_env = fastdds_profiles.environment(
+                    directory, transport, port, echo,
+                    non_blocking_send=config.get("tcp_non_blocking_send", False),
+                    buffer_bytes=config.get("tcp_buffer_bytes", fastdds_profiles.TCP_BUFFER_BYTES))
             cmd = command(config, config_path, args, echo=echo)
             commands.append(cmd)
             stream = stack.enter_context((directory / ("echo.log" if echo else "worker.log")).open("w"))
@@ -85,11 +110,8 @@ def run_case(config, args):
             stack.callback(stop, process)
             processes.append(process)
         write_json(directory / "commands.json", commands)
-        try:
-            await_phase(directory / "ready.json", processes,
-                        time.monotonic() + args.startup_timeout + args.warmup + args.watchdog_slack)
-        except TimeoutError as error:
-            raise StartupTimeout(str(error)) from error
+        ready_deadline = time.monotonic() + args.startup_timeout + args.warmup + args.watchdog_slack
+        await_worker_phase(directory / "ready.json", processes, ready_deadline, port)
         ready = json.loads((directory / "ready.json").read_text(encoding="utf-8"))
         if any(ready.get(key) != config[key] for key in ("version", "protocol", "buffer_policy")):
             raise RuntimeError("Worker contract mismatch. Rebuild and source the benchmark package.")
@@ -102,14 +124,23 @@ def run_case(config, args):
                 raise RuntimeError("Transport comparison requires rmw_fastrtps_cpp")
             fastdds_profiles.verify(processes, transport, port)
             ready["transport"] = fastdds_profiles.TRANSPORTS[transport]
-            write_json(directory / "ready.json", ready)
         roots = [process.pid for process in processes]
+        if config.get("tcp_fairness"):
+            # Inspect the actual worker sockets after warmup and before either
+            # the CPU snapshot or the timed release. Never infer sizes from XML.
+            evidence = tcp_buffers.observe(roots, port, config.get("tcp_buffer_bytes"))
+            write_json(directory / "tcp_buffers.json", evidence)
+            ready["tcp_buffers"] = evidence
+            if not evidence["verified"]:
+                print(f"  TCP buffers unverified: {evidence['reason']}", flush=True)
+        if transport or config.get("tcp_fairness"):
+            write_json(directory / "ready.json", ready)
         write_json(directory / "artifacts.json", loaded_artifacts(roots))
         before = cpu_snapshot(roots)
         cpu_begin = time.monotonic()
         (directory / "go").touch()
-        await_phase(directory / "done.json", processes,
-                    time.monotonic() + args.duration + config["drain_s"] + args.watchdog_slack)
+        done_deadline = time.monotonic() + args.duration + config["drain_s"] + args.watchdog_slack
+        await_worker_phase(directory / "done.json", processes, done_deadline, port)
         after = cpu_snapshot(roots)
         cpu_elapsed = time.monotonic() - cpu_begin
         cpu = cpu_delta(before, after, cpu_elapsed)
@@ -134,7 +165,7 @@ def collect_case(config, args, retries, failures):
         try:
             result = run_case(config, args)
         except Exception as error:
-            if isinstance(error, StartupTimeout) and attempt < args.startup_retries:
+            if isinstance(error, StartupTimeout) and error.retryable and attempt < args.startup_retries:
                 # ExitStack has stopped both workers. New paths and topics
                 # prevent stale signals or late replies from crossing attempts.
                 next_directory = directory.with_name(f"{directory.name}-retry-{attempt + 1}")
@@ -273,6 +304,16 @@ def make_plan(args, parser, output):
                             cpp_server=cpp_server, python_server=str(ROOT / "python_server.py"),
                             topic="/rpp_benchmark_" + uuid.uuid4().hex,
                             state=state, directory=str(output / directory), **qos)
+                        if args.tcp_fairness:
+                            config["tcp_fairness"] = True
+                            if backend == "ros2":
+                                # Expand only the service. One standard RPP measurement
+                                # is shared by all three comparisons within this block.
+                                for suffix, size_bytes, nonblocking in fastdds_profiles.TCP_FAIRNESS_PROFILES:
+                                    block.append(dict(config, ros_transport="tcp", tcp_buffer_bytes=size_bytes,
+                                                      tcp_non_blocking_send=nonblocking,
+                                                      directory=str(output / (directory + "-tcp-" + suffix))))
+                                continue
                         if backend == "ros2" and placement == "subprocess":
                             for transport in args.ros_transport:
                                 block.append(dict(config, ros_transport=transport,
@@ -332,6 +373,8 @@ def main():
     parser.add_argument("--watchdog-slack", type=float, default=15)
     parser.add_argument("--ros-transport", nargs="+", choices=tuple(fastdds_profiles.TRANSPORTS),
                         default=["tcp"], help="Fast DDS transports for separate ROS processes")
+    parser.add_argument("--tcp-fairness", action="store_true",
+                        help="Pair standard RPP RPC with three Fast DDS TCP service profiles")
     parser.add_argument("--ros-qos", nargs="+", choices=tuple(ROS_QOS_MODES),
                         default=["reliable"], help="Sensor QoS is only used for one-way streams")
     parser.add_argument("--cpp-rpp", default="rpp_bench_rpp_cpp")
@@ -355,8 +398,22 @@ def main():
         values = getattr(args, name)
         if values and len(set(values)) != len(values):
             parser.error(f"Repeated {name} values would duplicate a condition")
+    if args.tcp_fairness:
+        if (args.ros_transport != ["tcp"] or args.ros_protocol != ["service"]
+                or set(args.backend or ["ros2", "rpp"]) != {"ros2", "rpp"}
+                or any(CASES[case][2] != "subprocess" for case in args.case)
+                or args.native_python or args.native_borrow or args.include_python_view
+                or args.rpp_python_mode != ["sync"]):
+            parser.error("--tcp-fairness requires --ros-protocol service, subprocess cases, "
+                         "both backends, TCP only and standard RPP clients")
     output = args.output.expanduser().absolute()
     plan = make_plan(args, parser, output)
+    tcp_limits = fastdds_profiles.configure_tcp(plan)
+    if args.tcp_fairness and not args.plan:
+        try:
+            fastdds_profiles.require_fairness_limits(tcp_limits)
+        except ValueError as error:
+            parser.error(str(error))
     if (args.native_python or args.native_borrow) and not any(
             c.get("python_mode") == "native-borrow" for c in plan):
         parser.error("Native Python experiments require a remote Python RPC sender")
@@ -370,6 +427,15 @@ def main():
         return
     metadata = run_environment(args, plan)
     metadata["startup_retries"] = args.startup_retries
+    if tcp_limits:
+        metadata["ros_subprocess"]["tcp_buffer_limits"] = tcp_limits
+        if args.tcp_fairness:
+            print(f"TCP fairness: {tcp_limits}. Inspect tcp_buffers.json for kernel measurements.", flush=True)
+        elif any(case.get("tcp_non_blocking_send") for case in plan):
+            print(f"Fast DDS TCP buffer request {tcp_limits['requested_buffer_bytes']} bytes exceeds "
+                  f"host limits (wmem_max={tcp_limits['wmem_max']}, rmem_max={tcp_limits['rmem_max']}). "
+                  "Using non-blocking sends for ROS TCP request/reply. Reliable DDS may need "
+                  "to retransmit fragments.", flush=True)
     if args.include_python_view:
         # Earlier releases leak the owner for each get_data_as_view() call.
         from packaging.version import Version
@@ -385,6 +451,9 @@ def main():
         qos_label = f" {config['ros_qos']}" if config.get("ros_qos") else ""
         if config.get("ros_transport"):
             qos_label += f" {config['ros_transport']}"
+        if "tcp_buffer_bytes" in config:
+            policy = "non-blocking" if config["tcp_non_blocking_send"] else "blocking"
+            qos_label += f" {config['tcp_buffer_bytes'] // 1024} KiB {policy}"
         access = f" {config['python_mode']} {config['reply_access']}" if config.get("reply_access") else ""
         label = (f"{config['backend']} {config['protocol']}{access}{qos_label} {config['case']} "
                  f"{config['profile']} {config['rate_hz']:g} Hz {config['buffer_policy']} #{config['repeat']}")
@@ -400,8 +469,17 @@ def main():
     print(f"Results: {output / 'report.html'} (Markdown: {output / 'report.md'})")
     print(f"{len(plan)} planned runs, {len(results)} exported, {len(failures)} failed, "
           f"{len(retries)} startup retries.", flush=True)
+    incomplete_verification = False
+    if args.tcp_fairness:
+        verified = sum(result["endpoint"]["tcp_buffers"]["verified"] for result in results)
+        incomplete_verification = verified < len(results)
+        print(f"Verified TCP socket observations: {verified}/{len(plan)} planned runs.")
+        if incomplete_verification:
+            print("Incomplete socket verification. See tcp_buffers.json in unverified run directories.",
+                  file=sys.stderr)
     if failures:
         print(f"See {output / 'failures.json'}", file=sys.stderr)
+    if failures or incomplete_verification:
         raise SystemExit(1)
 
 

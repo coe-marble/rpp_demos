@@ -179,6 +179,7 @@ def summarize(directory):
         "configuration": {key: config.get(key) for key in (
             "case", "backend", "profile", "repeat", "sender", "receiver", "placement",
             "payload_bytes", "rate_hz", "duration_s", "warmup_s", "ros_qos", "ros_transport", "reliability",
+            "tcp_non_blocking_send", "tcp_fairness", "tcp_buffer_bytes",
             "qos_depth", "reply_timeout_s", "startup_timeout_s", "watchdog_slack_s", "drain_s",
             "reply_access", "python_mode", "protocol", "buffer_policy", "version") if key in config},
     }
